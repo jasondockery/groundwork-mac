@@ -64,10 +64,10 @@ class CommonSetupTests(unittest.TestCase):
                                 self.assertIn('brew "colima"', source)
                                 self.assertNotIn('cask "docker-desktop"', source)
                             if platform == "darwin" and not headless:
-                                for line in ('cask "chatgpt"', 'cask "claude"', 'cask "cursor"', 'cask "obsidian"'):
+                                for line in ('cask "chatgpt"', 'cask "claude"', 'cask "grok-build-app"', 'cask "obsidian"'):
                                     self.assertIn(line, source)
                             if headless:
-                                for app in ("chatgpt", "claude", "cursor", "docker-desktop"):
+                                for app in ("chatgpt", "claude", "grok-build-app", "docker-desktop"):
                                     self.assertNotIn(f'cask "{app}"\n', source)
                             self.assertNotIn('cask "freetube"', source)
                             if platform == "linux":

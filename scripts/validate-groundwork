@@ -2219,6 +2219,56 @@ EOF
     fail "an injection-like managed cask token was accepted"
   fi
 
+  cat >"$brew_output_fixture/cask-renamed-metadata.json" <<'EOF'
+{
+  "formulae": [],
+  "casks": [
+    {"token":"grok-build-app","old_tokens":["cursor"],"installed":"1.0","version":"1.1","sha256":"sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Cursor.app"]}]}
+  ]
+}
+EOF
+  printf '%s\n' cursor grok-build-app >"$brew_output_fixture/cask-renamed-both"
+  gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/cask-renamed-metadata.json" \
+    "$brew_output_fixture/cask-renamed-both" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/cask-renamed-both.tsv" \
+    || fail "renamed cask with both old and canonical tokens did not classify"
+  grep -qx $'grok-build-app\tauto-check\ttargeted-greedy-auto-updates\t1.0\t1.1\tCursor.app' \
+    "$brew_output_fixture/cask-renamed-both.tsv" \
+    || fail "renamed cask classification did not emit canonical token"
+
+  printf '%s\n' cursor >"$brew_output_fixture/cask-renamed-old-only"
+  gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/cask-renamed-metadata.json" \
+    "$brew_output_fixture/cask-renamed-old-only" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/cask-renamed-old-only.tsv" \
+    || fail "renamed cask with only old token did not classify"
+  grep -qx $'grok-build-app\tauto-check\ttargeted-greedy-auto-updates\t1.0\t1.1\tCursor.app' \
+    "$brew_output_fixture/cask-renamed-old-only.tsv" \
+    || fail "renamed cask old-only classification did not emit canonical token"
+
+  printf '%s\n' cursor grok-build-app extra-unlisted >"$brew_output_fixture/cask-renamed-extra"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/cask-renamed-metadata.json" \
+    "$brew_output_fixture/cask-renamed-extra" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/cask-renamed-extra.tsv" >/dev/null 2>&1; then
+    fail "extra expected token outside .token and .old_tokens was accepted"
+  fi
+
+  jq '.casks[0].old_tokens = ["cursor;touch-owned"]' \
+    "$brew_output_fixture/cask-renamed-metadata.json" \
+    >"$brew_output_fixture/renamed-malformed-old.json"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/renamed-malformed-old.json" \
+    "$brew_output_fixture/cask-renamed-both" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/renamed-malformed-old.tsv" >/dev/null 2>&1; then
+    fail "malformed old_tokens entry was accepted"
+  fi
+
   check "explicit application adoption safety"
   assert_not_contains 'GROUNDWORK_PROMPT_TTY|/dev/tty' \
     home/dot_local/bin/executable_groundwork-app-adopt \
@@ -18798,7 +18848,7 @@ PY
       # The antigravity desktop cask stays in the desktop-Mac block only.
       native_cask_pattern='^cask "(codex|claude-code@latest|grok-build|antigravity-cli)"([[:space:]]*#.*)?$'
       if [[ "$os" == linux && "$headless" == false ]]; then
-        native_cask_pattern="$native_cask_pattern|^cask \"cursor\"([[:space:]]*#.*)?$"
+        native_cask_pattern="$native_cask_pattern|^cask \"grok-build-app\"([[:space:]]*#.*)?$"
       fi
       if unexpected_casks="$(grep '^cask ' "$out_dir/$case_name/Brewfile" | grep -vE "$native_cask_pattern")"; then
         printf '%s\n' "$unexpected_casks" >&2
