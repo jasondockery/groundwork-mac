@@ -329,9 +329,6 @@ gw_brew_report_formula_dependents() {
 gw_brew_classify_cask_metadata() {
   local metadata_file="$1" expected_tokens_file="$2" vendor_policy_file="$3"
   local classification_file="$4"
-  local observed_tokens="${classification_file}.observed.$$"
-  local expected_sorted="${classification_file}.expected.$$"
-  local observed_sorted="${classification_file}.observed-sorted.$$"
 
   if [[ ! -r "$metadata_file" || ! -r "$expected_tokens_file" ||
     ! -r "$vendor_policy_file" ]]; then
@@ -359,6 +356,11 @@ gw_brew_classify_cask_metadata() {
       all(.casks[];
         (.token | type) == "string" and
         (.token | test("^[A-Za-z0-9@+._-]+$")) and
+        ((has("old_tokens") | not) or .old_tokens == null or
+          ((.old_tokens | type) == "array" and
+            all(.old_tokens[];
+              (type) == "string" and
+              test("^[A-Za-z0-9@+._-]+$")))) and
         (.installed | type) == "string" and
         (.version | type) == "string" and
         (.sha256 | type) == "string" and
@@ -378,17 +380,20 @@ gw_brew_classify_cask_metadata() {
     return 1
   fi
 
-  if ! jq -r '.casks[].token' "$metadata_file" >"$observed_tokens"; then
-    rm -f -- "$observed_tokens" "$expected_sorted" "$observed_sorted"
-    return 1
-  fi
-  LC_ALL=C sort "$expected_tokens_file" >"$expected_sorted"
-  LC_ALL=C sort "$observed_tokens" >"$observed_sorted"
-  if [[ -n "$(uniq -d "$expected_sorted")" ||
-  -n "$(uniq -d "$observed_sorted")" ]] \
-    || ! cmp -s "$expected_sorted" "$observed_sorted"; then
+  if ! jq -e --rawfile expected_raw "$expected_tokens_file" '
+      ($expected_raw | split("\n") | map(select(length > 0))) as $expected |
+      [.casks[].token] as $observed |
+      [.casks[] | (.old_tokens // [])[]] as $all_old |
+      ($observed + $all_old) as $all_known |
+      ($expected | length) == ($expected | unique | length) and
+      ($observed | length) == ($observed | unique | length) and
+      ($all_known | length) == ($all_known | unique | length) and
+      all(.casks[];
+        ([.token] + (.old_tokens // [])) |
+        any(. as $t | ($expected | index($t)) != null)) and
+      all($expected[]; . as $e | ($all_known | index($e)) != null)
+    ' "$metadata_file" >/dev/null; then
     echo "Groundwork: Homebrew cask metadata did not match the exact installed token set; no cask upgrade was attempted." >&2
-    rm -f -- "$observed_tokens" "$expected_sorted" "$observed_sorted"
     return 1
   fi
 
@@ -425,11 +430,10 @@ gw_brew_classify_cask_metadata() {
        else ["current", "ordinary"] end) as $decision |
       [ $c.token, $decision[0], $decision[1], $c.installed, $c.version, $apps ] | @tsv
     ' "$metadata_file" >"$classification_file"; then
-    rm -f -- "$observed_tokens" "$expected_sorted" "$observed_sorted" "$classification_file"
+    rm -f -- "$classification_file"
     echo "Groundwork: Homebrew cask classification failed; no cask upgrade was attempted." >&2
     return 1
   fi
-  rm -f -- "$observed_tokens" "$expected_sorted" "$observed_sorted"
 }
 
 # Validate an updater observation against the exact candidate set and write the

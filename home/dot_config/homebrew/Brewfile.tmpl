@@ -140,7 +140,7 @@ cask "t3-code@nightly"       # selected T3 Code train; provider sign-in remains 
 cask "claude"
 cask "chatgpt"
 cask "visual-studio-code"
-cask "cursor"
+cask "grok-build-app"
 cask "opencode-desktop"
 {{ if get $developer "antigravity" -}}
 cask "antigravity"           # Google Antigravity desktop app for Google AI Ultra
@@ -175,5 +175,5 @@ cask "antigravity-cli"       # checksummed agy for the terminal and T3 Code; Hom
 {{ end -}}
 brew "opencode"
 {{ if and (eq .chezmoi.os "linux") (not $headless) -}}
-cask "cursor"
+cask "grok-build-app"
 {{- end }}
