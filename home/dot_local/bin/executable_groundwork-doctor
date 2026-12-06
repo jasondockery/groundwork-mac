@@ -21,6 +21,7 @@ Options:
   --karabiner   run only the Karabiner compatibility and process section
   --always-on-apps  run only the always-on-app relaunch section
   --spotlight   run only the Spotlight exclusions section
+  --rex         run only the Rex terminal multiplexer section
   --docker      run only the Docker section
   --storage     run the storage report (opt-in: du over large trees can be
                 slow, so the default run skips it)
@@ -81,6 +82,9 @@ Sections (all run by default):
   Spotlight     the folders Groundwork keeps out of Spotlight and the live
                 Search Privacy list, read only when administrator permission
                 is already cached; otherwise the recorded list.
+  Rex           whether the rex CLI is on PATH, ~/.config/rex/init.lua exists,
+                Rex.app is present on desktop Macs, and a user Rex server
+                service is active on systemd Linux/WSL2 hosts.
   Docker        daemon reachability, engine hygiene (log rotation, image
                 store), disk usage, and leftovers: containers, dangling
                 images, volumes, and the labeled-ephemeral scratch images —
@@ -1525,6 +1529,63 @@ path_shadow_section() {
   "$helper" | sed 's/^/  /' || true
 }
 
+rex_section() {
+  heading "Rex"
+  local os_name="${GROUNDWORK_DOCTOR_OS:-$(uname -s)}"
+  local rex_bin="" rex_version="" timeout_bin="" rex_config="" rex_app="" active_unit=""
+  rex_bin="$(type -P rex 2>/dev/null || true)"
+  if [[ -n "$rex_bin" ]]; then
+    if [[ "$os_name" == Darwin ]]; then
+      timeout_bin="$(type -P gtimeout 2>/dev/null || type -P timeout 2>/dev/null || true)"
+    else
+      timeout_bin="$(type -P timeout 2>/dev/null || true)"
+    fi
+    if [[ -n "$timeout_bin" ]]; then
+      rex_version="$("$timeout_bin" --kill-after=2s 5 "$rex_bin" --version 2>&1 | head -n 1 || true)"
+    else
+      rex_version="$("$rex_bin" --version 2>&1 | head -n 1 || true)"
+    fi
+    if [[ -n "$rex_version" ]]; then
+      ok "CLI: $rex_bin ($rex_version)"
+    else
+      warn "CLI: $rex_bin did not report a version."
+    fi
+  else
+    if [[ "$os_name" == Darwin ]]; then
+      warn "CLI: rex is not on PATH (desktop Macs install cask 'rex-app' via Homebrew)."
+    else
+      warn "CLI: rex is not on PATH (run 'chezmoi apply' or Superlogical's --user installer)."
+    fi
+  fi
+
+  rex_config="${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua"
+  if [[ -f "$rex_config" ]]; then
+    ok "config: $rex_config (apply edits with: rex config reload)"
+  else
+    note "config: $rex_config is absent (run 'chezmoi apply' to seed the starter file)"
+  fi
+
+  if [[ "$os_name" == Darwin ]]; then
+    rex_app="${GROUNDWORK_DOCTOR_REX_APP:-/Applications/Rex.app}"
+    if [[ -d "$rex_app" ]]; then
+      ok "desktop app: $rex_app"
+    else
+      note "desktop app: $rex_app is absent (expected on desktop Macs via cask 'rex-app')"
+    fi
+  elif [[ "$os_name" == Linux ]]; then
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+      active_unit="$(systemctl --user list-units --type=service --state=active --no-legend 'rex*.service' 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+      if [[ -n "$active_unit" ]]; then
+        ok "server service: active ($active_unit)"
+      else
+        note "server service: no active Rex user service (run 'rex server install' to register and start it)"
+      fi
+    else
+      note "systemd user session is not active here; start a user server manually with 'rex server start'"
+    fi
+  fi
+}
+
 section=""
 
 while (($#)); do
@@ -1540,6 +1601,7 @@ while (($#)); do
     --karabiner) section="karabiner" ;;
     --always-on-apps) section="always-on-apps" ;;
     --spotlight) section="spotlight" ;;
+    --rex) section="rex" ;;
     --storage) section="storage" ;;
     -h | --help)
       usage
@@ -1572,6 +1634,7 @@ case "$section" in
     always_on_apps_section
     power_section
     spotlight_section
+    rex_section
     docker_section
     printf '\nRun groundwork-doctor --storage for the (slower) curated disk-usage report.\n'
     ;;
@@ -1585,6 +1648,7 @@ case "$section" in
   karabiner) karabiner_section ;;
   always-on-apps) always_on_apps_section ;;
   spotlight) spotlight_section ;;
+  rex) rex_section ;;
   docker) docker_section ;;
   storage) storage_section ;;
 esac

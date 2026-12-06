@@ -342,6 +342,8 @@ font-family = JetBrainsMono Nerd Font</code></pre>
       <div class="callout note">
         <span class="label">Fresh starts in home</span>
         <p>A fresh Ghostty launch opens in your home folder (<code>~</code>). New tabs, windows, and splits inherit the folder you are already working in, so quick side shells stay near the task. tmux owns project persistence and restoration; Ghostty stays a clean window around it.</p>
+      <h2 id="rex"><span class="hash" aria-hidden="true">#</span>Persistent multiplexer: Rex</h2>
+      <p>Desktop Macs also install <strong>Rex</strong> via Homebrew (<code>cask &quot;rex-app&quot;</code>), providing <code>/Applications/Rex.app</code>, the <code>rex</code> CLI, and shell completions. Linux and WSL2 setups install the <code>rex</code> CLI and server into <code>~/.local/bin</code> with Superlogical&apos;s official <code>--user</code> installer when no system package is present. Groundwork seeds a starter <code>~/.config/rex/init.lua</code> only when absent so local customizations stay yours; reload edits with <code>rex config reload</code> and verify installation with <code>groundwork-doctor --rex</code>. See <a href="https://github.com/jasondockery/groundwork-core/blob/main/docs/rex.md">Rex in groundwork-core</a> for the shared OS contract.</p>
       </div>
 
       <h2><span class="hash" aria-hidden="true">#</span>Communication</h2>

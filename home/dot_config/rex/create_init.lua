@@ -1,0 +1,12 @@
+-- Rex terminal multiplexer configuration (~/.config/rex/init.lua)
+-- Seeded once by Groundwork when absent; edits here stay yours.
+-- Apply changes to a running Rex server with:
+--   rex config reload
+--
+-- Shared Groundwork contract and OS conventions:
+--   core/docs/rex.md (https://github.com/jasondockery/groundwork-core/blob/main/docs/rex.md)
+-- Upstream documentation:
+--   https://www.superlogical.com/rex
+--
+-- Keep personal secrets, MagicDNS hostnames, Tailscale IP addresses,
+-- SSH keys, and account identifiers out of tracked templates.
