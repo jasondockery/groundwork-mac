@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# On desktop macOS, Homebrew's `rex-app` cask owns Rex (/Applications/Rex.app,
+# $HOMEBREW_PREFIX/bin/rex, and shell completions). Superlogical's shell
+# installer targets Linux and FreeBSD only.
+if [[ "$(uname -s)" == Darwin ]]; then
+  exit 0
+fi
+
+# On Linux and WSL2, leave an existing system or package-managed `rex` outside
+# ~/.local/bin to its package manager so ~/.local/bin never shadows it.
+# Otherwise install into ~/.local/bin via Superlogical's official `--user`
+# installer (no sudo, verifies SHA-256, and runs `rex server install` when
+# systemd is active). `update-all` sets GROUNDWORK_UPDATE_SCOPE=maintenance
+# before `chezmoi apply` to update a regular ~/.local/bin/rex in place.
+
+local_rex="$HOME/.local/bin/rex"
+deadline=""
+
+require_deadline() {
+  if [[ -n "$deadline" ]]; then
+    return 0
+  fi
+  deadline="timeout"
+  command -v "$deadline" >/dev/null 2>&1 || {
+    echo "GNU timeout is required for the Rex installer." >&2
+    exit 1
+  }
+}
+
+run_official_user_installer() {
+  local action="$1"
+  local installer
+  require_deadline
+  installer="$(mktemp)"
+  trap 'rm -f "${installer:-}"' RETURN
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time 60 \
+    -fsSL https://pkgs.superlogical.com/rex/install.sh -o "$installer"
+  echo "${action} Rex via the official user installer (five-minute deadline; installer output follows)."
+  "$deadline" --kill-after=5s 300 sh "$installer" --user </dev/null
+  [[ -x "$local_rex" ]] || {
+    echo "The official installer did not create $local_rex." >&2
+    exit 1
+  }
+  "$deadline" --kill-after=5s 15 "$local_rex" version
+}
+
+path_without_local=""
+IFS=':' read -r -a path_entries <<<"${PATH}"
+for entry in "${path_entries[@]}"; do
+  [[ "$entry" == "$HOME/.local/bin" ]] && continue
+  if [[ -z "$path_without_local" ]]; then
+    path_without_local="$entry"
+  else
+    path_without_local="${path_without_local}:${entry}"
+  fi
+done
+
+other_rex=""
+if [[ -n "$path_without_local" ]]; then
+  other_rex="$(PATH="$path_without_local" command -v rex || true)"
+fi
+if [[ -n "$other_rex" && -x "$other_rex" ]]; then
+  exit 0
+fi
+
+if [[ -e "$local_rex" || -L "$local_rex" ]]; then
+  if [[ ! -x "$local_rex" || -d "$local_rex" ]]; then
+    echo "Preserving unusable $local_rex; inspect its ownership and permissions before retrying." >&2
+    exit 1
+  fi
+  if [[ -L "$local_rex" ]]; then
+    exit 0
+  fi
+  if [[ "${GROUNDWORK_UPDATE_SCOPE:-}" == maintenance ]]; then
+    run_official_user_installer "Updating"
+  fi
+  exit 0
+fi
+
+run_official_user_installer "Installing"

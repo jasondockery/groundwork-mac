@@ -1248,6 +1248,7 @@ validate_static_foundation() {
   python3 -B tests/test_stay_awake.py
   python3 -B tests/test_local_inference.py
   python3 -B tests/test_antigravity.py
+  python3 -B tests/test_rex.py
   python3 -B tests/test_git_filter_repo.py
   python3 -B tests/test_claude_code_owner.py
   python3 -B tests/test_claude_auto_handover.py

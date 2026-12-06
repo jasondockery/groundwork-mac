@@ -135,7 +135,7 @@
       "canonical": "home/dot_config/homebrew/Brewfile.tmpl",
       "agePolicy": "external-tool-policy",
       "compensatingControl": "Homebrew channel provenance, Groundwork's update transaction, and managed cask checksum policy govern installed releases.",
-      "note": "Homebrew owns installed formula and cask versions; Renovate does not edit the Brewfile. Checksummed casks such as antigravity-cli stay on the ordinary update-all lane. The antigravity app cask sets auto_updates and stays on the existing self-updating classification."
+      "note": "Homebrew owns installed formula and cask versions; Renovate does not edit the Brewfile. Checksummed casks such as antigravity-cli stay on the ordinary update-all lane. Self-updating app casks such as antigravity and rex-app set auto_updates and stay on the existing self-updating classification."
     },
     {
       "id": "mise-runtime-channels",
@@ -247,11 +247,11 @@
       "id": "headless-release-assets",
       "classification": "intentional-manual",
       "manager": "install-time-release-discovery",
-      "paths": ["Dockerfile", "scripts", "home/run_after_19-herdr.sh.tmpl"],
+      "paths": ["Dockerfile", "scripts", "home/run_after_19-herdr.sh.tmpl", "home/run_after_19-rex.sh.tmpl"],
       "canonical": "Dockerfile and headless installer scripts",
       "agePolicy": "unsupported-by-renovate",
       "compensatingControl": "Installers use bounded official release discovery, published checksum verification where available, and disposable image proof.",
-      "note": "Headless release assets are not static Renovate edit targets. Missing Herdr uses the bounded official stable installer, which requires the release manifest's SHA-256 digest, only when Homebrew cannot provide the formula. A fallback binary in ~/.local/bin is removed when a Homebrew Herdr is the same version or newer, so it cannot shadow that binary. Existing package-managed installs stay with their package manager. update-all runs herdr update for any regular file at ~/.local/bin/herdr when Homebrew does not provide the formula."
+      "note": "Headless release assets are not static Renovate edit targets. Missing Herdr uses the bounded official stable installer, which requires the release manifest's SHA-256 digest, only when Homebrew cannot provide the formula. A fallback binary in ~/.local/bin is removed when a Homebrew Herdr is the same version or newer, so it cannot shadow that binary. On Linux and WSL2, missing Rex uses Superlogical's bounded official --user installer into ~/.local/bin, which verifies the release archive's SHA-256 checksum and leaves system-managed installs untouched. Existing package-managed installs stay with their package manager. update-all updates regular ~/.local/bin fallback binaries during maintenance."
     }
   ]
 }
