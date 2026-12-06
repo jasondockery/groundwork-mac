@@ -124,7 +124,6 @@ brew "defaultbrowser"
 cask "zoom"
 cask "slack"
 cask "raycast"                # keyboard-first launcher; Quicklinks jump to daily links
-mas "Anybox", id: 1593408455  # native bookmarks: menu-bar mode + Anydock profiles (paid; buy in App Store first)
 {{ if $xcode -}}
 mas "Xcode", id: 497799835    # optional native Apple/iOS development; requires App Store sign-in/ownership
 {{- end }}
@@ -153,7 +152,6 @@ cask "obsidian"
 cask "ollama-app"            # menu-bar app for Smart Connections. Skipped when local_inference installs the formula; both provide ollama.
 {{- end }}
 cask "discord"               # communities / gaming / dev servers
-cask "whatsapp"              # messaging
 cask "iina"                  # modern media player (mpv-backed); plays what QuickTime won't
 cask "appcleaner"            # remove plain dragged-in apps and their related files after checking the vendor/Homebrew path first
 {{- end }}

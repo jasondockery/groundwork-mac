@@ -93,8 +93,8 @@ not downloaded merely because its metadata says it can self-update.
 ## Always-on apps get relaunched, not just reported
 
 Homebrew quits a running GUI app while replacing its cask and never relaunches
-it. `groundwork-apps-start` reopens Karabiner-Elements, Raycast, BetterDisplay,
-and Anybox — the always-on set — when installed but not running, and
+it. `groundwork-apps-start` reopens Karabiner-Elements, Raycast, and
+BetterDisplay — the always-on set — when installed but not running, and
 `groundwork-update-run.tmpl` calls it directly after a successful Homebrew
 lane on macOS. This is a deliberate, previously-agreed decision with two
 specific reasons, not an oversight:

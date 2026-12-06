@@ -363,10 +363,10 @@ gw_brew_report_classification \
   "Homebrew bundle" "$bundle_receipt" "$bundle_log_final" "$bundle_status"
 
 {{- if and (eq .chezmoi.os "darwin") (not .headless) }}
-# Homebrew may quit always-on apps (Karabiner, Raycast, BetterDisplay,
-# Anybox) during an install/upgrade and does not relaunch them; reopen any
-# that are installed but not running so hotkeys, keyboard rules, and menu-bar
-# services do not silently disappear.
+# Homebrew may quit always-on apps (Karabiner, Raycast, BetterDisplay) during
+# an install/upgrade and does not relaunch them; reopen any that are installed
+# but not running so hotkeys, keyboard rules, and display services do not
+# silently disappear.
 "$HOME/.local/bin/groundwork-apps-start" || true
 {{- end }}
 

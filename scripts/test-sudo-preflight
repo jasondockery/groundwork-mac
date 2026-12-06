@@ -148,8 +148,8 @@ class SudoTests(unittest.TestCase):
         self.assertFalse(self.state.exists())
 
     def test_pending_app_store_entries_use_exact_installed_ids(self):
-        self.stub("mas", 'printf "1593408455 Anybox (1.0)\\n"')
-        self.manifest.write_text('mas "Anybox", id: 1593408455\nmas "Xcode", id: 497799835\n')
+        self.stub("mas", 'printf "900000001 Sample App (1.0)\\n"')
+        self.manifest.write_text('mas "Sample App", id: 900000001\nmas "Xcode", id: 497799835\n')
         result = self.run_shell("/bin/bash", "-c", 'source "$1"; groundwork_pending_mas_entries "$2"', "review", str(LIB), str(self.manifest))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, 'mas "Xcode", id: 497799835\n')
