@@ -133,7 +133,7 @@
     <div class="content">
       <p class="eyebrow">Graphical apps</p>
       <h1>The apps around the terminal — browsers, a launcher, notes.</h1>
-      <p class="lead">Not everything happens in a terminal. On a Mac, Groundwork installs a small desktop layer around the agent workflow: the browser you inspect with, a launcher that keeps context one keystroke away, a durable link library, display controls, and notes. Linux and headless machines skip this layer; the point is to support the work, not make every app mandatory.</p>
+      <p class="lead">Not everything happens in a terminal. On a Mac, Groundwork installs a small desktop layer around the agent workflow: the browser you inspect with, a launcher that keeps context one keystroke away, display controls, and notes. Linux and headless machines skip this layer; the point is to support the work, not make every app mandatory.</p>
 
       <div class="trigger"><b>When you'll want this</b> Switching between browsers, notes, launchers, and references is breaking your development flow.</div>
 
@@ -141,26 +141,24 @@
       <p>Groundwork should only automate settings that live in stable files, templates, or documented macOS defaults. Many Mac apps keep their real state in app databases, account sync, Keychain, iCloud, or per-device stores; those should stay in the app that owns them.</p>
       <table class="keytable">
         <tr><td><strong>Managed by Groundwork</strong></td><td>Shell, Git, tmux, Neovim, Ghostty, Karabiner merge config, selected macOS defaults, Brave on desktop Macs, the Brave policy profile rendered from groundwork-core, the Bitwarden extension offer, and Obsidian vault/plugin seed files.</td></tr>
-        <tr><td><strong>Use app sync/export</strong></td><td>Raycast aliases, hotkeys, snippets, Quicklinks, and extensions belong in Raycast Cloud Sync if available on your plan, or Raycast export/import. Anybox links, folders, tags, Smart Lists, Quick Links, snippets, and Anydock profiles sync through iCloud. Brave Sync is optional and owned by the account you sign into.</td></tr>
+        <tr><td><strong>Use app sync/export</strong></td><td>Raycast aliases, hotkeys, snippets, Quicklinks, and extensions belong in Raycast Cloud Sync if available on your plan, or Raycast export/import. Brave Sync is optional and owned by the account you sign into.</td></tr>
         <tr><td><strong>Manual by design</strong></td><td>App Store purchases, sign-in, password-manager unlock, API keys, SSH-agent approval, default-browser confirmation, macOS privacy prompts, display presets, and app-level hotkeys that depend on your hands, monitors, and existing shortcuts.</td></tr>
       </table>
       <div class="callout note">
         <span class="label">Why not write app databases?</span>
-        <p>It would look automated for a moment and then drift. Raycast, Anybox, BetterDisplay, and password managers are allowed to change their private storage, encrypt it, sync it, or rewrite it on launch. Groundwork keeps those steps short and repeatable instead of reverse-engineering state that the app owns.</p>
+        <p>It would look automated for a moment and then drift. Raycast, BetterDisplay, and password managers are allowed to change their private storage, encrypt it, sync it, or rewrite it on launch. Groundwork keeps those steps short and repeatable instead of reverse-engineering state that the app owns.</p>
       </div>
 
       <h2 id="link-workflow"><span class="hash" aria-hidden="true">#</span>One link workflow</h2>
-      <p>You can choose another capable browser, launcher, or bookmark manager. If you use the installed Brave, Raycast, and Anybox stack, give each tool one clear job instead of maintaining three competing libraries.</p>
+      <p>You can choose another capable browser, launcher, or bookmark manager. With the installed Brave and Raycast stack, give each tool one clear job instead of maintaining competing bookmark lists.</p>
       <div class="callout key">
         <span class="label">One owner for each job</span>
-        <p><strong>Brave is the working surface, Raycast is the launcher, and Anybox is the durable bookmark library.</strong> A tiny Brave bookmarks bar and a few Raycast Quicklinks may duplicate important destinations for speed; Anybox remains the source of truth for everything worth keeping.</p>
+        <p><strong>Brave is the working surface and Raycast is the launcher.</strong> Keep a small Brave bookmarks bar for links you want visible while browsing, and use a few Raycast Quicklinks for exact destinations you open constantly.</p>
       </div>
       <table class="keytable">
-        <tr><td><strong>Brave · hot cache</strong></td><td>Keep roughly six to ten links you need at a glance, plus an optional <strong>Daily</strong> folder. This is a visual working set, not the archive.</td></tr>
-        <tr><td><strong>Raycast · front door</strong></td><td>Open exact frequent destinations with a small set of native Quicklinks. Use <code>ab</code> for Anybox Search Links and <code>as</code> for Anybox Save Current Tab.</td></tr>
-        <tr><td><strong>Anybox · durable library</strong></td><td>Keep all saved links here. Start with <strong>Daily</strong>, <strong>Work/&lt;project&gt;</strong>, <strong>Personal</strong>, and <strong>Reference</strong> folders; use tags for themes that cross those folders.</td></tr>
+        <tr><td><strong>Brave · hot cache</strong></td><td>Keep roughly six to ten links you need at a glance, plus an optional <strong>Daily</strong> folder. This is a visual working set, not an unbounded pile.</td></tr>
+        <tr><td><strong>Raycast · front door</strong></td><td>Open exact frequent destinations with a small set of native Quicklinks, and use the Browser Bookmarks extension when you want to search browser bookmarks from the launcher.</td></tr>
       </table>
-      <p>The daily loop is short: save a page to Anybox with <code>as</code> or the browser extension, leave it in Unsorted when you are busy, and retrieve it with <code>ab</code>. Once a week, empty Unsorted, remove dead or duplicated links, and demote anything that no longer deserves space in Brave or a Raycast Quicklink.</p>
 
       <h2 id="browsers"><span class="hash" aria-hidden="true">#</span>Browsers</h2>
       <table class="keytable">
@@ -207,16 +205,16 @@
         <tr><td>Extensions</td><td>A store of add-ons — GitHub, Homebrew, and more</td></tr>
       </table>
       <h3 id="shortcut-conventions">Aliases, Quicklinks, and hotkeys</h3>
-      <p>There are two kinds of Raycast shortcuts, and mixing them up is where people create conflicts. <strong>Typed aliases</strong> are words you type after Raycast is open. <strong>Global hotkeys</strong> are key chords that work everywhere. Use lots of aliases, but keep global hotkeys rare and consistent. Anybox Quick Links are a separate optional global text-detection feature, described below.</p>
+      <p>There are two kinds of Raycast shortcuts, and mixing them up is where people create conflicts. <strong>Typed aliases</strong> are words you type after Raycast is open. <strong>Global hotkeys</strong> are key chords that work everywhere. Use lots of aliases, but keep global hotkeys rare and consistent.</p>
       <table class="keytable">
-        <tr><td><strong>Typed aliases</strong></td><td>Use short, memorable lowercase triggers such as <code>gh</code> for GitHub, <code>cal</code> for calendar, <code>docs</code> for your docs site, <code>ab</code> for Anybox Search Links, and <code>as</code> for Anybox Save Current Tab. They run after you open Raycast, so they do not collide with macOS shortcuts like <kbd>⌘</kbd><kbd>Tab</kbd>.</td></tr>
+        <tr><td><strong>Typed aliases</strong></td><td>Use short, memorable lowercase triggers such as <code>gh</code> for GitHub, <code>cal</code> for calendar, and <code>docs</code> for your docs site. They run after you open Raycast, so they do not collide with macOS shortcuts like <kbd>⌘</kbd><kbd>Tab</kbd>.</td></tr>
         <tr><td><strong>Good keywords</strong></td><td>Prefer two to five characters, tied to the thing you want, and easy to type with one hand. Avoid single letters, full app names, and words you already search for often; those create noisy search results instead of speed.</td></tr>
         <tr><td><strong>Global hotkeys</strong></td><td>Keep only Cmd+Space for the launcher. Clear extension, clipboard, and window-management hotkeys in Settings → Shortcuts; older versions expose command hotkeys under Extensions. Typed aliases stay inside the launcher.</td></tr>
         <tr><td><strong>Reserved habits</strong></td><td>Do not override core macOS/browser muscle memory unless you mean to: <kbd>⌘</kbd><kbd>Space</kbd> for Raycast, <kbd>⌘</kbd><kbd>Tab</kbd>, <kbd>⌘</kbd><kbd>Q</kbd>, <kbd>⌘</kbd><kbd>W</kbd>, <kbd>⌘</kbd><kbd>H</kbd>, browser tab keys, and Mission Control keys.</td></tr>
       </table>
       <div class="callout tip">
         <span class="label">Make it your ⌘Space</span>
-        <p>Raycast, not Anybox, should replace Spotlight. In System Settings &rarr; Keyboard &rarr; Keyboard Shortcuts &rarr; Spotlight, change or uncheck "Show Spotlight search," then set Raycast's hotkey to <span class="keys"><kbd>⌘</kbd><kbd>Space</kbd></span> (its onboarding offers to do this for you). chezmoi installs Raycast, but this hotkey lives in Raycast/macOS settings, so use Raycast Cloud Sync if it is available on your plan, or export/import a Raycast config to reproduce it.</p>
+        <p>Raycast should replace Spotlight. In System Settings &rarr; Keyboard &rarr; Keyboard Shortcuts &rarr; Spotlight, change or uncheck "Show Spotlight search," then set Raycast's hotkey to <span class="keys"><kbd>⌘</kbd><kbd>Space</kbd></span> (its onboarding offers to do this for you). chezmoi installs Raycast, but this hotkey lives in Raycast/macOS settings, so use Raycast Cloud Sync if it is available on your plan, or export/import a Raycast config to reproduce it.</p>
       </div>
       <div class="callout note">
         <span class="label">Raycast extensions are not browser add-ons</span>
@@ -233,60 +231,22 @@
         <tr><td><strong>Window management</strong></td><td>Search a window command inside Raycast if needed; leave global hotkeys empty</td></tr>
         <tr><td><strong>Quicklinks</strong></td><td>Keep roughly five to ten exact destinations or parameterized searches you open constantly. Add a <code>daily</code> tag and choose <strong>Open With → Brave Browser</strong>. In <strong>Raycast Settings → Quicklinks</strong>, enable the global <strong>Prefer Existing Tabs</strong> setting to reuse matching open tabs instead of creating duplicates.</td></tr>
         <tr><td><strong>Aliases &amp; hotkeys</strong></td><td>Use typed aliases inside the launcher. Keep its only global hotkey on Cmd+Space</td></tr>
-        <tr><td><strong>Extensions</strong></td><td>Add from the Store — Browser Bookmarks, Browser Tabs, GitHub, Homebrew, Anybox, the VS Code project opener — and search them right from the bar</td></tr>
+        <tr><td><strong>Extensions</strong></td><td>Add from the Store — Browser Bookmarks, Browser Tabs, GitHub, Homebrew, the VS Code project opener — and search them right from the bar</td></tr>
       </table>
       <p>Reproducing your Raycast setup on another Mac isn't something chezmoi can do because Raycast keeps aliases, hotkeys, extensions, and Quicklinks internally. Use Raycast Cloud Sync if it is available on your plan; otherwise use Settings → Advanced → <strong>Export</strong> to a <code>.rayconfig</code> file and <strong>Import</strong> it on the other machine. Keep full exports out of Git: they are private, not reviewable like text config, and may include settings you did not mean to publish. Keep only the launcher&apos;s <span class="keys"><kbd>⌘</kbd><kbd>Space</kbd></span> global shortcut. Clear other global shortcuts after importing or syncing settings.</p>
 
       <h3>Bookmarks, tabs, and links in Raycast</h3>
       <table class="keytable">
-        <tr><td><strong>Raycast Quicklink</strong></td><td>A launcher entry for one exact frequent destination or parameterized search. It is intentionally a small speed layer, not the durable library.</td></tr>
-        <tr><td><strong>Anybox Quick Find</strong></td><td>Anybox's search window for the durable library; it can search everything or be scoped to a tag or Smart List. The Raycast Anybox extension exposes the library through Search Links.</td></tr>
-        <tr><td><strong>Anybox Quick Link</strong></td><td>An optional global typed-keyword expansion. It is not a Raycast alias or Quicklink and it requires extra system permission.</td></tr>
-        <tr><td><strong>Chrome bookmark</strong></td><td>A visible link in the small browser hot cache. Keep only the destinations that earn permanent space in the current working surface.</td></tr>
-        <tr><td><strong>Browser Bookmarks extension</strong></td><td>A compatibility bridge for bookmarks that already live in Chrome or Safari. It is useful during migration or when another browser must retain its own library, but it is not the Groundwork source of truth.</td></tr>
+        <tr><td><strong>Raycast Quicklink</strong></td><td>A launcher entry for one exact frequent destination or parameterized search. Keep it focused on the links you open every day.</td></tr>
+        <tr><td><strong>Browser bookmark</strong></td><td>A visible link in the small browser hot cache. Keep only the destinations that earn permanent space in the current working surface.</td></tr>
+        <tr><td><strong>Browser Bookmarks extension</strong></td><td>A compatibility bridge for bookmarks that live in installed browsers such as Brave, Chrome, or Safari.</td></tr>
         <tr><td><strong>Browser Tabs</strong></td><td>Use for live open tabs in browsers Raycast can read through macOS automation, especially Safari and Chromium-family browsers.</td></tr>
-        <tr><td><strong>Browser add-ons</strong></td><td>Install Anybox and Obsidian Web Clipper yourself if you want them. Groundwork offers only Bitwarden, with <code>browser-extensions --open</code>. Those other add-ons are for capturing pages, not for making Raycast itself work.</td></tr>
+        <tr><td><strong>Browser add-ons</strong></td><td>Install Obsidian Web Clipper yourself if you want it. Groundwork offers only Bitwarden, with <code>browser-extensions --open</code>.</td></tr>
       </table>
 
       <h3>Asking Claude, GPT, or Grok from Raycast</h3>
       <p>There are two good paths. <strong>Raycast Pro</strong> is the cleanest: use Quick AI from the root Raycast search, AI Chat for longer conversations, AI Commands on selected text, and the model picker when you want Claude, OpenAI, or Grok. No per-model extension setup; Raycast owns the subscription and routing.</p>
       <p>The no-subscription path is <strong>bring your own keys</strong>: install separate ChatGPT, Claude, and Grok extensions from the Store and configure each with its provider API key. It is more fiddly, but it lets you pay providers directly. Run <code>raycast-extensions --tier ai --open</code> to open the relevant Store searches and Raycast AI docs.</p>
-      <div class="callout note">
-        <span class="label">Anybox in Raycast</span>
-        <p>If Raycast Settings only shows Anybox under <strong>Applications</strong>, the Raycast extension is not installed yet. Install the <a href="https://www.raycast.com/anybox/anybox" target="_blank" rel="noopener">Anybox Raycast extension</a> from the Raycast Store, or run <code>open 'raycast://extensions/anybox/anybox?source=webstore'</code>. Its Save Current Tab commands work through Anybox, and its Search Links command has its own required API Key preference. Copy the key from the <strong>Anybox app</strong> &rarr; Preferences &rarr; General, then select the <strong>Search Links</strong> command row in Raycast Settings and paste it there. Add Raycast aliases <code>ab</code> for Search Links and <code>as</code> for Save Current Tab; these are fast, memorable, and do not compete with global macOS shortcuts.</p>
-      </div>
-      <table class="keytable">
-        <tr><td><strong>Search Tags</strong></td><td>On — tags should be searchable from Raycast.</td></tr>
-        <tr><td><strong>Search Folders</strong></td><td>On — folders matter once Anybox becomes the shared project/client/teaching link library.</td></tr>
-        <tr><td><strong>Show Tags</strong></td><td>On — useful context while scanning results.</td></tr>
-        <tr><td><strong>Show Folders</strong></td><td>On — useful context while scanning results.</td></tr>
-        <tr><td><strong>As Icons</strong></td><td>Off — list view is faster to scan from Raycast.</td></tr>
-        <tr><td><strong>Prefer Link Icons in Icons view</strong></td><td>Off — only matters if icon view is enabled.</td></tr>
-      </table>
-
-      <h2><span class="hash" aria-hidden="true">#</span>Anybox — bookmarks</h2>
-      <p>Anybox is the durable source of truth for saved links. It supports nested folders, nested tags, Smart Lists, Quick Find, and iCloud sync, so the library stays useful without depending on one browser's bookmark database.</p>
-      <h3>Using it day to day</h3>
-      <p>Three motions cover it: <strong>save</strong>, <strong>organize</strong>, <strong>recall</strong>.</p>
-      <table class="keytable">
-        <tr><td><strong>Save a link</strong></td><td>Use Raycast's <code>as</code> alias, the Anybox browser extension, Anybox's capture hotkey, or the macOS share sheet. Leave the link in Unsorted when speed matters.</td></tr>
-        <tr><td><strong>Organize</strong></td><td>Move links into folders such as <strong>Daily</strong>, <strong>Work/&lt;project&gt;</strong>, <strong>Personal</strong>, and <strong>Reference</strong>. Add tags for cross-cutting topics instead of creating a second folder tree.</td></tr>
-        <tr><td><strong>Recall</strong></td><td>Open Anybox Quick Find or use the Raycast <code>ab</code> alias for Search Links. Both search the durable library.</td></tr>
-      </table>
-      <div class="callout note">
-        <span class="label">Quick Links are an advanced global feature</span>
-        <p>An Anybox Quick Link is detected when its keyword is typed anywhere outside Anybox. The keyword must be at least two characters, and Anybox requires macOS Accessibility access to observe it. Groundwork's ordinary path is Raycast aliases and native Quicklinks; enable Anybox Quick Links only when you intentionally want system-wide text detection, and choose uncommon keywords that will not expand during normal typing.</p>
-      </div>
-      <p><strong>Profiles belong to Anydock</strong>, Anybox's favorite-link dock. Use them only when you want different Anydock layouts for work and personal contexts; use folders and tags to organize the actual library.</p>
-      <p>Run it as a <strong>menu-bar</strong> app so it's always a keystroke away, and it syncs everything through iCloud to your other devices. Pro removes the small free-library cap, which makes Anybox a real shared bookmark layer for work, home, teaching, and client links.</p>
-      <div class="callout note">
-        <span class="label">Sync, not dotfiles</span>
-        <p>Anybox links, folders, tags, Smart Lists, Quick Links, snippets, Anydock profiles, and menu-bar behavior are app-owned state. Set them once in Anybox and let iCloud carry them to your other Apple devices. The Anybox API key also stays out of the repo: paste it into the Raycast Anybox command preference by hand so it remains a local secret.</p>
-      </div>
-      <div class="callout note">
-        <span class="label">It's a paid App Store app</span>
-        <p>Anybox is bought once from the App Store — the setup can't purchase it for you. Buy and sign in there first; after that it updates and syncs on its own. There is no AI switch you need for this workflow; Anybox is the link library, not the AI layer.</p>
-      </div>
 
       <h2><span class="hash" aria-hidden="true">#</span>BetterDisplay — resolutions and monitors</h2>
       <p>BetterDisplay owns the display layer: menu-bar resolution changes, favorite display modes, refresh rates, brightness/DDC controls for supported monitors, and protection against layouts drifting when displays reconnect. Raycast launches commands; BetterDisplay changes the screens those windows live on.</p>
@@ -351,7 +311,6 @@ font-family = JetBrainsMono Nerd Font</code></pre>
       <table class="keytable">
         <tr><td><strong>Slack</strong> &middot; <strong>Zoom</strong></td><td>Team chat and calls</td></tr>
         <tr><td><strong>Discord</strong></td><td>Communities and dev servers</td></tr>
-        <tr><td><strong>WhatsApp</strong></td><td>Personal messaging</td></tr>
       </table>
 
       <h2 id="antigravity"><span class="hash" aria-hidden="true">#</span>Antigravity</h2>
@@ -394,19 +353,12 @@ font-family = JetBrainsMono Nerd Font</code></pre>
       <div class="drill">
         <div class="num">3</div>
         <div class="body">
-          <h3>Connect the link workflow</h3>
-          <p>Buy and sign into Anybox from the App Store, enable its menu-bar mode, create the starter folders above, and install its Raycast extension. Paste the Anybox API key into Search Links, assign <code>ab</code> and <code>as</code>, then save and reopen one page. Keep Anybox Quick Links off unless you intentionally want global typed-keyword detection.</p>
-        </div>
-      </div>
-      <div class="drill">
-        <div class="num">4</div>
-        <div class="body">
           <h3>Choose your display presets</h3>
           <p>Open BetterDisplay, mark the resolutions you actually use as favorites, and make sure the menu bar icon is visible. If you use an external display, test brightness and input control.</p>
         </div>
       </div>
       <div class="drill">
-        <div class="num">5</div>
+        <div class="num">4</div>
         <div class="body">
           <h3>Open your notes</h3>
           <p>Launch Obsidian, open the iCloud vault, and make a note. Type <code>[[</code> and watch it offer to link to other notes — that's the whole idea.</p>
@@ -416,7 +368,7 @@ font-family = JetBrainsMono Nerd Font</code></pre>
       <h2><span class="hash" aria-hidden="true">#</span>Going deeper</h2>
       <ul>
         <li><a href="https://support.google.com/chrome/" target="_blank" rel="noopener">Chrome help</a> &middot; <a href="https://manual.raycast.com" target="_blank" rel="noopener">Raycast manual</a> &middot; <a href="macos.html">macOS desktop</a></li>
-        <li><a href="https://anybox.app/getting-started" target="_blank" rel="noopener">Anybox Getting Started</a> &middot; <a href="https://manual.raycast.com/quicklinks" target="_blank" rel="noopener">Raycast Quicklinks</a> &middot; <a href="https://betterdisplay.pro/" target="_blank" rel="noopener">BetterDisplay</a> &middot; <a href="https://help.obsidian.md" target="_blank" rel="noopener">Obsidian help</a></li>
+        <li><a href="https://manual.raycast.com/quicklinks" target="_blank" rel="noopener">Raycast Quicklinks</a> &middot; <a href="https://betterdisplay.pro/" target="_blank" rel="noopener">BetterDisplay</a> &middot; <a href="https://help.obsidian.md" target="_blank" rel="noopener">Obsidian help</a></li>
         <li><a href="https://support.apple.com/en-us/102610" target="_blank" rel="noopener">Apple: uninstall apps</a> &middot; <a href="https://support.apple.com/guide/mac-help/optimize-storage-space-syspf5a64aa6/mac" target="_blank" rel="noopener">Apple: optimize storage</a> &middot; <a href="https://docs.brew.sh/Cask-Cookbook#stanza-zap" target="_blank" rel="noopener">Homebrew cask zap</a> &middot; <a href="https://freemacsoft.net/appcleaner/" target="_blank" rel="noopener">AppCleaner</a></li>
       </ul>
 

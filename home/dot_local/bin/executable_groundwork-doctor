@@ -73,8 +73,8 @@ Sections (all run by default):
                 memory when macOS exposes them. One snapshot never becomes a
                 made-up growth rate.
   Always-on apps
-                whether Karabiner-Elements, Raycast, BetterDisplay, and Anybox
-                are running. update-all reports the same finding but never
+                whether Karabiner-Elements, Raycast, and BetterDisplay are
+                running. update-all reports the same finding but never
                 relaunches them itself; this is where you'd notice it between
                 runs and where the actual relaunch command is named.
   Power         (macOS) whether stay awake on power is wanted here and why,
@@ -271,7 +271,7 @@ always_on_apps_section() {
   if [[ "$found" -eq 1 ]]; then
     note "Reopen them now: groundwork-apps-start"
   else
-    ok "Every installed always-on app (Karabiner-Elements, Raycast, BetterDisplay, Anybox) is running"
+    ok "Every installed always-on app (Karabiner-Elements, Raycast, BetterDisplay) is running"
   fi
 }
 
