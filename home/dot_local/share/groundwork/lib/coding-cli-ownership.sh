@@ -377,3 +377,61 @@ gw_t3_claude_subagent_caps_report() {
   done <<<"$rows"
   return 0
 }
+
+# Report only: disk usage of T3 Code's Electron IndexedDB directory, measured
+# via du without ever opening the database. No-op when the directory is absent.
+# Warns above 512 MiB (overridable via GROUNDWORK_T3_INDEXEDDB_WARN_MIB) with
+# safe object-store-only recovery instructions that preserve connection profiles.
+gw_t3_indexeddb_report() {
+  local os_name config_home dir warn_mib warn_kib kib size_human
+  os_name="${GROUNDWORK_DOCTOR_OS:-$(uname -s 2>/dev/null || true)}"
+  case "$os_name" in
+    Darwin)
+      dir="$HOME/Library/Application Support/t3code-v2/IndexedDB"
+      ;;
+    Linux)
+      config_home="${XDG_CONFIG_HOME:-}"
+      [[ "$config_home" == /* ]] || config_home="$HOME/.config"
+      dir="$config_home/t3code-v2/IndexedDB"
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+  [[ -d "$dir" ]] || return 0
+
+  warn_mib="${GROUNDWORK_T3_INDEXEDDB_WARN_MIB:-512}"
+  [[ "$warn_mib" =~ ^[0-9]+$ ]] || warn_mib=512
+  warn_kib=$((warn_mib * 1024))
+
+  if ! command -v du >/dev/null 2>&1 || ! command -v awk >/dev/null 2>&1; then
+    printf 'T3 Code warning: IndexedDB directory (%s) size could not be measured (du or awk unavailable).\n' "$dir"
+    return 0
+  fi
+
+  kib="$(du -skH "$dir" 2>/dev/null | awk 'NR == 1 { print $1 }')" || kib=""
+  if [[ ! "$kib" =~ ^[0-9]+$ ]]; then
+    printf 'T3 Code warning: IndexedDB directory (%s) size could not be measured.\n' "$dir"
+    return 0
+  fi
+
+  size_human="$(awk -v kib="$kib" 'BEGIN {
+    if (kib >= 1048576) printf "%.1f GiB\n", kib / 1048576
+    else if (kib >= 1024) printf "%.1f MiB\n", kib / 1024
+    else printf "%d KiB\n", kib
+  }')"
+
+  if ((kib > warn_kib)); then
+    printf 'T3 Code warning: IndexedDB cache is %s (%s), above the %s MiB threshold.\n' \
+      "$size_human" "$dir" "$warn_mib"
+    echo 'Safe recovery (manual; groundwork-doctor never modifies T3 Code storage):'
+    echo '  1. Confirm your threads are synced.'
+    echo '  2. In T3 Code, open DevTools → Application → IndexedDB → t3code:connection-runtime.'
+    echo '  3. Clear ONLY the "thread" object store.'
+    echo '  NEVER delete the whole t3code:connection-runtime database: its "catalog" object store holds connection profiles, credentials, and remote tokens.'
+  else
+    printf 'T3 Code: IndexedDB cache is %s (%s; threshold %s MiB).\n' \
+      "$size_human" "$dir" "$warn_mib"
+  fi
+  return 0
+}
