@@ -59,7 +59,7 @@ Sections (all run by default):
                 Also checks T3 Code's IndexedDB cache directory size (read-only,
                 without opening the database) and warns above 512 MiB with safe
                 object-store-only recovery instructions.
-                T3 Code's settings and IndexedDB are read, never changed.
+                T3 Code's settings are read, never changed.
   Commit identity
                 the groundwork-core commit identity guard: whether the user-level
                 hooks are installed and point at the pinned guard, whether a
