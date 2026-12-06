@@ -18671,7 +18671,7 @@ PY
   done <home/dot_local/share/groundwork/commands.tsv
 
   check "supply-chain guardrails"
-  grep -qE '^FROM ubuntu:24\.04@sha256:[0-9a-f]{64}$' Dockerfile
+  grep -qE '^FROM ubuntu:26\.04@sha256:[0-9a-f]{64}$' Dockerfile
   # The apply layer's cache key is the chezmoi source, not the whole context.
   # Copying `.` made every docs or script edit rerun a multi-minute apply.
   # shellcheck disable=SC2016 # Dockerfile uses a literal $USER build arg.
