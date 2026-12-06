@@ -13,7 +13,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 BREWFILE = REPO / "home/dot_config/homebrew/Brewfile.tmpl"
 REX_HOOK = REPO / "home/run_after_19-rex.sh.tmpl"
-REX_INIT = REPO / "home/dot_config/rex/create_init.lua"
+REX_INIT = REPO / "home/dot_config/rex/init.lua"
 DOCTOR = REPO / "home/dot_local/bin/executable_groundwork-doctor"
 
 
@@ -90,11 +90,13 @@ class RexTests(unittest.TestCase):
                 # Never install the unrelated Perl `rex` formula.
                 self.assertNotIn('brew "rex"', rendered)
 
-    def test_starter_init_lua_is_seeded_non_destructively(self) -> None:
+    def test_managed_init_lua_and_local_override_support(self) -> None:
         self.assertTrue(REX_INIT.is_file())
+        self.assertFalse((REPO / "home/dot_config/rex/create_init.lua").exists())
         content = REX_INIT.read_text(encoding="utf-8")
         self.assertIn("rex config reload", content)
         self.assertIn("core/docs/rex.md", content)
+        self.assertIn("/rex/local.lua", content)
 
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
@@ -105,9 +107,10 @@ class RexTests(unittest.TestCase):
                 encoding="utf-8",
             )
             config_path = home / ".config/rex/init.lua"
+            local_override = home / ".config/rex/local.lua"
             env = dict(os.environ, HOME=str(home))
 
-            # First apply creates the starter file.
+            # Apply creates the managed init.lua file.
             first = subprocess.run(
                 [
                     "chezmoi",
@@ -132,9 +135,9 @@ class RexTests(unittest.TestCase):
             self.assertTrue(config_path.is_file())
             self.assertEqual(config_path.read_text(encoding="utf-8"), content)
 
-            # User edits survive a subsequent chezmoi apply.
-            custom = "-- custom user config\n"
-            config_path.write_text(custom, encoding="utf-8")
+            # Machine-local overrides in local.lua survive chezmoi apply.
+            custom = "-- machine-local override\n"
+            local_override.write_text(custom, encoding="utf-8")
             second = subprocess.run(
                 [
                     "chezmoi",
@@ -156,7 +159,7 @@ class RexTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(second.returncode, 0, second.stderr)
-            self.assertEqual(config_path.read_text(encoding="utf-8"), custom)
+            self.assertEqual(local_override.read_text(encoding="utf-8"), custom)
 
     def test_rex_hook_syntax_and_behavior(self) -> None:
         rendered = self.render_template(REX_HOOK, os_name="linux", arch="amd64", headless=True)
@@ -238,7 +241,11 @@ printf 'installer %s\\n' "$*" >>"{calls_log}"
 mkdir -p "$HOME/.local/bin"
 cat <<'EOB' >"$HOME/.local/bin/rex"
 #!/bin/sh
-echo "rex 1.0.0"
+if [ "$1" != "version" ]; then
+  echo "Error: unknown flag: $1" >&2
+  exit 2
+fi
+echo "rex 1.0.1"
 EOB
 chmod +x "$HOME/.local/bin/rex"
 EOS
@@ -303,7 +310,10 @@ EOS
             home = root / "home"
             home.mkdir()
             fake_bin = root / "bin"
-            make_executable(fake_bin / "rex", "#!/usr/bin/env bash\necho 'rex 1.0.0'\n")
+            make_executable(
+                fake_bin / "rex",
+                "#!/usr/bin/env bash\n[[ \"${1:-}\" == version ]] || exit 2\necho 'rex 1.0.1'\n",
+            )
             config = home / ".config/rex/init.lua"
             config.parent.mkdir(parents=True)
             config.write_text("-- test\n", encoding="utf-8")
@@ -324,7 +334,7 @@ EOS
             )
             self.assertEqual(mac_res.returncode, 0, mac_res.stderr)
             self.assertIn("== Rex ==", mac_res.stdout)
-            self.assertIn("rex 1.0.0", mac_res.stdout)
+            self.assertIn("rex 1.0.1", mac_res.stdout)
             self.assertIn(str(config), mac_res.stdout)
             self.assertIn(f"desktop app: {fake_app}", mac_res.stdout)
 
@@ -341,7 +351,7 @@ EOS
             )
             self.assertEqual(linux_res.returncode, 0, linux_res.stderr)
             self.assertIn("== Rex ==", linux_res.stdout)
-            self.assertIn("rex 1.0.0", linux_res.stdout)
+            self.assertIn("rex 1.0.1", linux_res.stdout)
 
 
 if __name__ == "__main__":

@@ -43,7 +43,7 @@ run_official_user_installer() {
     echo "The official installer did not create $local_rex." >&2
     exit 1
   }
-  "$deadline" --kill-after=5s 15 "$local_rex" --version
+  "$deadline" --kill-after=5s 15 "$local_rex" version
 }
 
 path_without_local=""

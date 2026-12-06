@@ -1541,9 +1541,9 @@ rex_section() {
       timeout_bin="$(type -P timeout 2>/dev/null || true)"
     fi
     if [[ -n "$timeout_bin" ]]; then
-      rex_version="$("$timeout_bin" --kill-after=2s 5 "$rex_bin" --version 2>&1 | head -n 1 || true)"
+      rex_version="$("$timeout_bin" --kill-after=2s 5 "$rex_bin" version 2>&1 | head -n 1 || true)"
     else
-      rex_version="$("$rex_bin" --version 2>&1 | head -n 1 || true)"
+      rex_version="$("$rex_bin" version 2>&1 | head -n 1 || true)"
     fi
     if [[ -n "$rex_version" ]]; then
       ok "CLI: $rex_bin ($rex_version)"
@@ -1562,7 +1562,7 @@ rex_section() {
   if [[ -f "$rex_config" ]]; then
     ok "config: $rex_config (apply edits with: rex config reload)"
   else
-    note "config: $rex_config is absent (run 'chezmoi apply' to seed the starter file)"
+    note "config: $rex_config is absent (run 'chezmoi apply' to install it)"
   fi
 
   if [[ "$os_name" == Darwin ]]; then
@@ -1574,11 +1574,11 @@ rex_section() {
     fi
   elif [[ "$os_name" == Linux ]]; then
     if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
-      active_unit="$(systemctl --user list-units --type=service --state=active --no-legend 'rex*.service' 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+      active_unit="$(systemctl --user list-units --type=service,socket --state=active --no-legend 'rex.*' 2>/dev/null | awk 'NR==1 {print $1}' || true)"
       if [[ -n "$active_unit" ]]; then
-        ok "server service: active ($active_unit)"
+        ok "server unit: active ($active_unit)"
       else
-        note "server service: no active Rex user service (run 'rex server install' to register and start it)"
+        note "server unit: no active Rex user unit (run 'rex server install' to register and start it)"
       fi
     else
       note "systemd user session is not active here; start a user server manually with 'rex server start'"
