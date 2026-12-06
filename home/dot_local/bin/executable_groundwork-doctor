@@ -56,6 +56,9 @@ Sections (all run by default):
                 and whether each T3 Claude instance's Environment variables cap
                 subagents (CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=4,
                 CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1).
+                Also checks T3 Code's IndexedDB cache directory size (read-only,
+                without opening the database) and warns above 512 MiB with safe
+                object-store-only recovery instructions.
                 T3 Code's settings are read, never changed.
   Commit identity
                 the groundwork-core commit identity guard: whether the user-level
@@ -1449,6 +1452,7 @@ ai_tools_section() {
   gw_claude_dual_install_report "$owner"
   gw_t3_claude_report "$owner"
   gw_t3_claude_subagent_caps_report
+  gw_t3_indexeddb_report
 }
 
 # The pinned core's owner remote pattern list: next to the installed guard's
