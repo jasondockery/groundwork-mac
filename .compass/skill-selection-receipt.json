@@ -1,7 +1,7 @@
 {
   "schema": "compass.skill-selection-receipt",
   "schemaVersion": 1,
-  "artifactReceiptSha256": "371305904f9ebb6382a9b6d9e665d9f7f4b481b8a3f1b8673cf04ed3355f063b",
+  "artifactReceiptSha256": "5a39d6a72b27e2d6dbdb3682b9cd7683079ca1cfc0977b1ebb15c68c2e7407c7",
   "selection": {
     "path": "compass.skills.json",
     "sha256": "90a0cefebaa5d1fff4cddbfcec785a6741ae64d5bd3df1dc8e529613195d9936"
