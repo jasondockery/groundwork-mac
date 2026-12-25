@@ -18867,8 +18867,12 @@ PY
   done
   # The GitHub token reaches the apply only as a BuildKit secret env, never as
   # an ARG, ENV, or copied file, so it cannot enter image history or a layer.
-  dockerfile_apply='RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN chezmoi --source /opt/groundwork apply'
+  # Throwaway download caches are removed in the same layer so image export and
+  # GHA cache do not carry gigabytes of already-extracted archives.
+  # shellcheck disable=SC2016 # Dockerfile expands $HOME inside the container build.
+  dockerfile_apply='RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN chezmoi --source /opt/groundwork apply && rm -rf "$HOME/.cache/Homebrew" "$HOME/.cache/mise" && sudo rm -rf /var/lib/apt/lists/*'
   grep -qxF "$dockerfile_apply" Dockerfile
+  grep -qF "type=gha,mode=max,compression=zstd,force-compression=true" .github/workflows/ci.yml
   assert_no_matches "Dockerfile must pass GitHub tokens only as BuildKit secrets" \
     rg -n -i '^[[:space:]]*(ARG|ENV)[[:space:]].*(GITHUB_TOKEN|GH_TOKEN)|build-args?:.*TOKEN|--build-arg[ =][^ ]*TOKEN' \
     Dockerfile .github/workflows
