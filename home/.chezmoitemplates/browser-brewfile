@@ -1,6 +1,6 @@
 {{- /* One canonical browser selection used by the installed browser manifest
 and rendered validation. Every desktop Mac posture installs Brave.
-Release posture does not change the browser, and headless profiles select
+Release posture does not change the browser, and headless setups select
 none. Policies come from groundwork-core, not a second copy. */ -}}
 {{- $headless := false -}}
 {{- if hasKey . "headless" }}{{- $headless = .headless -}}{{- end -}}

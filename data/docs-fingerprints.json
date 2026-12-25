@@ -18,8 +18,8 @@
       "lastmod": "2026-12-25"
     },
     "apps.html": {
-      "sha256": "813d7549d0facd3fda39703307f82d0040331e13cefadcc26ce5c31c4247e4f3",
-      "lastmod": "2026-12-06"
+      "sha256": "e539fb4825d92f6d0d9965c2289aec1ddf7957768cb6816bab63d65c2889c5bc",
+      "lastmod": "2026-12-25"
     },
     "cheatsheet.html": {
       "sha256": "b4aac4bd3b36b4cf8310fe01fd5805fb3a3ccab4a7c6d85f523a0185a045403e",
@@ -38,7 +38,7 @@
       "lastmod": "2026-08-11"
     },
     "commands.html": {
-      "sha256": "ab8297c4dba5ea11ad9254a1ec9edb8bfb22a892ca0a8644289acdb7c8251cb1",
+      "sha256": "55c41a180637a9ea1bed750b780634f700158c6231758e1d799cd2d1d39fb092",
       "lastmod": "2026-12-25"
     },
     "customizing.html": {
@@ -50,8 +50,8 @@
       "lastmod": "2026-08-11"
     },
     "dependencies.html": {
-      "sha256": "3724e6f3b7a7ce9fcfaa3727ddd87e65a56e9817efaf83d6af8fa16f6f9ec1fa",
-      "lastmod": "2026-10-31"
+      "sha256": "16e950978676bce55f916b57f33b48ffe09ea979f508f9349f96148b01fc1b05",
+      "lastmod": "2026-12-25"
     },
     "development.html": {
       "sha256": "bdf9f7f1313f4e7fe4d8b17e63f8e2f17c5302e87c08d59808368637b55f16bd",
@@ -106,16 +106,16 @@
       "lastmod": "2026-10-16"
     },
     "herdr.html": {
-      "sha256": "9796cdb07b7071928d37f56091b8aed86a2c97ce5cf8f2b660b555549d1fe617",
-      "lastmod": "2026-10-24"
+      "sha256": "318614c1e880a5022f1c01bb9344e6b0369c0fd00d9ccb8ccc37ad3517f70c3e",
+      "lastmod": "2026-12-25"
     },
     "index.html": {
       "sha256": "e991a6552cfce5bea1df4675fed29bd27068bf27d15638ea81ca69640d8ee7c7",
       "lastmod": "2026-12-06"
     },
     "installed.html": {
-      "sha256": "04d77a5e15619ef638038df7c46f7f592b1564c6b39958bdd430543a65d89709",
-      "lastmod": "2026-12-06"
+      "sha256": "9ac3f3e5ba599b1894cb5f6b47295f16049c7fd3f298b3085343a3888e906a63",
+      "lastmod": "2026-12-25"
     },
     "keyboard.html": {
       "sha256": "de050cec0c5b72215e75f9dea81f4301cef219c5788df609af0aed75e1b60d42",
@@ -162,8 +162,8 @@
       "lastmod": "2026-12-06"
     },
     "setup.html": {
-      "sha256": "bcfc2134d8f17b591919b0bd206e72d91fa09c4ad3f757805043dd9e7c3361ab",
-      "lastmod": "2026-11-27"
+      "sha256": "031ba35bba00ef9bd2772ecf205ada13efe60c2b1a7007f82aa6e0a8637f8a62",
+      "lastmod": "2026-12-25"
     },
     "shell.html": {
       "sha256": "4eba0bef70f43e29c15a1732c03b1a47527cecbfb67769cd543c27b877286d2e",
@@ -182,12 +182,12 @@
       "lastmod": "2026-10-18"
     },
     "tmux.html": {
-      "sha256": "d3708db1a58856436577d202a8b9e07e111cae850871d04f15be0510f2920ca2",
-      "lastmod": "2026-10-31"
+      "sha256": "73f25b55372421bf472171408ef5411732841db351d85845905551778d2147f5",
+      "lastmod": "2026-12-25"
     },
     "troubleshooting.html": {
-      "sha256": "1733b953081b923d42b1bb4672805f033adc97c319baa0ec7ec2a47c31a81803",
-      "lastmod": "2026-12-06"
+      "sha256": "f03adfcedc40e1ed44e30ded6802a2b96c4f1a1e2e913d9c171cd706c6611323",
+      "lastmod": "2026-12-25"
     },
     "web-dev.html": {
       "sha256": "e384668191118b00dd30b2f0210d98d8b8b45d865b2b88f06dd856e9b71a3d3c",

@@ -1309,13 +1309,13 @@ class BraveBrowserTests(unittest.TestCase):
         script.chmod(0o755)
         result = self.run_brave("--apply", env=self._env_without_profile())
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("profile data is missing", result.stderr)
+        self.assertIn("setup data is missing", result.stderr)
         self.assertFalse((self.share / "Brave-Browser.mobileconfig").exists())
 
         self._chezmoi_data('{"headless":false}')
         incomplete = self.run_brave("--apply", env=self._env_without_profile())
         self.assertEqual(incomplete.returncode, 1, incomplete.stderr)
-        self.assertIn("profile data is incomplete", incomplete.stderr)
+        self.assertIn("setup data is incomplete", incomplete.stderr)
         self.assertFalse((self.share / "Brave-Browser.mobileconfig").exists())
 
         self._chezmoi_data("[]")

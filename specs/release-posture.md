@@ -141,7 +141,7 @@ They are read once and never written back:
 - The presence of a stored `profile_preset` still marks a pre-multiplexer
   install, which keeps tmux instead of the fresh-install Herdr recommendation.
 
-Nothing fails. `groundwork-profile` is a one-line shim: every invocation points
+Nothing fails. `groundwork-profile` is a two-line shim: every invocation points
 to `groundwork-configure` and changes nothing. `scripts/validate-groundwork`
 holds a migration case for each retired key and a grep guard that keeps the
 retired names out of everything except the migration readers, history, and
@@ -237,7 +237,7 @@ The editor path stays rendered files.
 `brave-browser` installs `Brave Browser.app`. The cask is checksummed and
 declares `auto_updates: true`, so it lives in the main Brewfile and Sparkle
 owns later updates. `Brewfile.browser` records the selection. The cask audit
-fails if a desktop profile omits Brave, selects Chrome, or a headless profile
+fails if a desktop setup omits Brave, selects Chrome, or a headless setup
 selects a GUI browser. There is no exception registry.
 
 Start with families that actually need a decision. Do not model software with

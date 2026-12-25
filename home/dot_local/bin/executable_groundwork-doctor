@@ -332,14 +332,14 @@ browser_section() {
     return 0
   fi
   if ! command -v chezmoi >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
-    warn "chezmoi and jq are required to read the selected browser profile; status is unknown."
+    warn "chezmoi and jq are required to read the machine setup; browser status is unknown."
     return 0
   fi
 
   local data headless posture xcode beta password_manager brave_headless
   if ! data="$(chezmoi data --format=json 2>/dev/null)" \
     || ! printf '%s' "$data" | jq -e 'type == "object"' >/dev/null 2>&1; then
-    warn "Groundwork could not read the chezmoi profile; browser status is unknown."
+    warn "Groundwork could not read the chezmoi setup; browser status is unknown."
     return 0
   fi
   headless="$(printf '%s' "$data" | jq -r '.headless // false')"
@@ -376,11 +376,11 @@ browser_section() {
   fi
   [[ "$posture_valid" == "true" ]] || return 0
   if [[ "$headless" == "true" ]]; then
-    ok "headless profile selects no GUI browser"
+    ok "headless setup selects no GUI browser"
     return 0
   fi
   if [[ -z "$password_manager" || -z "$brave_headless" ]]; then
-    warn "Groundwork could not read the Brave profile selection; browser status is unknown."
+    warn "Groundwork could not read the Brave setup data; browser status is unknown."
     return 0
   fi
   local brave_script

@@ -66,13 +66,13 @@ MULTIPLEXER_KEY_ORIGINS = {
     "tmux-plugin",
 }
 
-# These executables support another public command or an automatic hook. They
-# are not standalone learner interfaces.
-# Retired commands keep a one-line shim that points to their replacement. They
+# Retired commands keep a short shim that points to their replacement. They
 # are not learner interfaces, so the catalog does not list them.
 RETIRED_EXECUTABLES = {
     "groundwork-profile",
 }
+# These executables support another public command or an automatic hook. They
+# are not standalone learner interfaces.
 INTERNAL_EXECUTABLES = {
     "groundwork-apply-source-warning",
     "groundwork-apps-start",
