@@ -1,12 +1,12 @@
-#!/usr/bin/env bash
-set -euo pipefail
-
 {{- $wsl := false -}}
 {{- if and (eq .chezmoi.os "linux") (hasKey .chezmoi "kernel") -}}
 {{- if contains "microsoft" (lower (toString (get .chezmoi.kernel "osrelease"))) -}}
 {{- $wsl = true -}}
 {{- end -}}
 {{- end -}}
+#!/usr/bin/env bash
+set -euo pipefail
+
 {{ if and (or (eq .chezmoi.os "darwin") (eq .chezmoi.os "linux")) (not $wsl) -}}
 # Converge .stignore and trash-can versioning for an already-paired
 # groundwork-obsidian folder. Never adds the folder at install, never changes

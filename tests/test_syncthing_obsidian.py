@@ -691,8 +691,11 @@ class SyncthingRenderTests(unittest.TestCase):
                 rendered = render(HOOK, data)
                 script = root / "hook.sh"
                 script.write_text(rendered, encoding="utf-8")
+                self.assertIn("\nset -euo pipefail\n", rendered)
                 syntax = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
                 self.assertEqual(syntax.returncode, 0, syntax.stderr)
+                exec_res = subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env, check=False)
+                self.assertEqual(exec_res.returncode, 0, exec_res.stderr)
                 self.assertEqual("apply-obsidian" in rendered, expected)
 
 
