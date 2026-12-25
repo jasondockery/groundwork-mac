@@ -1,0 +1,1248 @@
+#!/usr/bin/env python3
+"""Manage Syncthing pairing and the groundwork-obsidian vault folder.
+
+Implements the groundwork-core Syncthing contract (core/docs/syncthing.md) for
+groundwork-mac:
+  - show: print this machine's Syncthing device ID
+  - add: pair a device over Tailscale and share groundwork-shared,
+    groundwork-freetube, and (when configured) groundwork-obsidian
+  - obsidian-vault: save, decline (--none), or clear (--clear) the local
+    syncthing.obsidian_vault state key
+  - obsidian-promote: safely promote groundwork-obsidian from receiveonly to
+    sendreceive after reviewing local changes
+  - apply-obsidian: idempotent post-apply maintenance for an existing
+    groundwork-obsidian folder (never adds the folder, changes its type,
+    pauses it, or creates/moves/merges vault files)
+  - status: read-only report of Syncthing, saved vault choice, and folder state
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+import xml.etree.ElementTree as ET
+
+
+MIN_SYNCTHING_VERSION = (2, 1, 2)
+EXPECTED_GUI_ADDRESS = "127.0.0.1:8384"
+TAILSCALE_ALLOWED_NETWORKS = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
+
+STATE_FILENAME = "syncthing.json"
+OBSIDIAN_VAULT_KEY = "syncthing.obsidian_vault"
+
+FOLDER_SHARED = "groundwork-shared"
+FOLDER_FREETUBE = "groundwork-freetube"
+FOLDER_OBSIDIAN = "groundwork-obsidian"
+
+OBSIDIAN_STIGNORE_LINES = (
+    "/.obsidian/workspace.json",
+    "/.obsidian/workspace-mobile.json",
+    "/.obsidian/cache",
+)
+
+TRASHCAN_VERSIONING = {
+    "type": "trashcan",
+    "params": {"cleanoutDays": "0"},
+}
+
+DEVICE_ID_RE = re.compile(r"^[A-Z2-7]{7}(?:-[A-Z2-7]{7}){7}$")
+VERSION_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
+MAGICDNS_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$")
+
+
+class SyncthingError(RuntimeError):
+    """Expected operational failure with an actionable message."""
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        self.print_usage(sys.stderr)
+        print(f"{self.prog}: error: {message}", file=sys.stderr)
+        self.exit(64)
+
+
+def run_command(command: list[str], *, timeout: int = 10) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        command,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        env=dict(os.environ, LC_ALL="C"),
+        check=False,
+    )
+
+
+def is_wsl() -> bool:
+    path = Path("/proc/sys/kernel/osrelease")
+    try:
+        return path.exists() and "microsoft" in path.read_text(encoding="utf-8", errors="replace").lower()
+    except OSError:
+        return False
+
+
+def platform_block() -> tuple[int, str] | None:
+    if is_wsl():
+        return 1, "WSL is not a Syncthing peer; run Syncthing on the Windows host."
+    if shutil.which("omarchy"):
+        return 1, "Use groundwork-omarchy-mac-arm64; never apply this engine on Omarchy."
+    if platform.system() not in {"Darwin", "Linux"}:
+        return 1, f"Unsupported platform: {platform.system()}."
+    return None
+
+
+def service_start_hint() -> str:
+    return "STNODEFAULTFOLDER=1 brew services start syncthing"
+
+
+def state_dir() -> Path:
+    root = Path(os.environ["XDG_STATE_HOME"]) if os.environ.get("XDG_STATE_HOME") else Path.home() / ".local" / "state"
+    return root / "groundwork"
+
+
+def state_path() -> Path:
+    return state_dir() / STATE_FILENAME
+
+
+def load_state() -> dict[str, object]:
+    path = state_path()
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise SyncthingError(f"Could not inspect state file {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise SyncthingError(f"State file {path} must be a regular file, not a symlink or directory.")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SyncthingError(f"State file {path} could not be read: {exc}") from exc
+    if not isinstance(data, dict):
+        raise SyncthingError(f"State file {path} must contain a JSON object.")
+    return data
+
+
+def save_state(data: dict[str, object]) -> None:
+    path = state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise SyncthingError(f"Refusing to write through symlink {path}.")
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{STATE_FILENAME}.tmp.")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def get_saved_obsidian_vault() -> str | None:
+    data = load_state()
+    if OBSIDIAN_VAULT_KEY not in data:
+        return None
+    value = data[OBSIDIAN_VAULT_KEY]
+    if not isinstance(value, str) or not value:
+        raise SyncthingError(f"State key {OBSIDIAN_VAULT_KEY} in {state_path()} is invalid.")
+    return value
+
+
+def parse_version(text: str) -> tuple[int, int, int] | None:
+    match = VERSION_RE.search(text or "")
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def format_version(ver: tuple[int, int, int]) -> str:
+    return f"{ver[0]}.{ver[1]}.{ver[2]}"
+
+
+def check_binary_version() -> tuple[str, tuple[int, int, int]]:
+    syncthing_bin = shutil.which("syncthing")
+    if not syncthing_bin:
+        raise SyncthingError("syncthing is not on PATH. Install it with: brew install syncthing")
+    try:
+        proc = run_command([syncthing_bin, "--version"], timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SyncthingError(f"Failed to run syncthing --version: {exc}") from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise SyncthingError(f"syncthing --version failed: {detail}")
+    ver = parse_version(proc.stdout)
+    if ver is None:
+        raise SyncthingError(f"Could not parse syncthing version from: {proc.stdout.strip()!r}")
+    if ver < MIN_SYNCTHING_VERSION:
+        raise SyncthingError(
+            f"Syncthing {format_version(ver)} is older than required "
+            f"{format_version(MIN_SYNCTHING_VERSION)}; refusing to proceed."
+        )
+    return syncthing_bin, ver
+
+
+def syncthing_config_dir() -> Path:
+    home = Path.home()
+    if platform.system() == "Darwin":
+        primary = home / "Library" / "Application Support" / "Syncthing"
+        legacy = home / ".config" / "syncthing"
+    else:
+        state_home = Path(os.environ["XDG_STATE_HOME"]) if os.environ.get("XDG_STATE_HOME") else home / ".local" / "state"
+        primary = state_home / "syncthing"
+        config_home = Path(os.environ["XDG_CONFIG_HOME"]) if os.environ.get("XDG_CONFIG_HOME") else home / ".config"
+        legacy = config_home / "syncthing"
+    if (primary / "config.xml").exists():
+        return primary
+    if (legacy / "config.xml").exists():
+        return legacy
+    return primary
+
+
+def check_file_mode_0600(path: Path) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise SyncthingError(f"Required Syncthing file is missing: {path}") from exc
+    except OSError as exc:
+        raise SyncthingError(f"Could not stat {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise SyncthingError(f"Required Syncthing file must be a regular file: {path}")
+    mode = stat.S_IMODE(st.st_mode)
+    if mode != 0o600:
+        raise SyncthingError(
+            f"{path} has mode {mode:04o}; required mode is 0600. Fix with: chmod 0600 {path}"
+        )
+
+
+def read_syncthing_config(cfg_dir: Path) -> tuple[str, str]:
+    """Validate config.xml and key.pem modes and return (gui_address, api_key)."""
+    if os.environ.get("STGUIADDRESS"):
+        raise SyncthingError("STGUIADDRESS is set in the environment; unset it before running.")
+    config_xml = cfg_dir / "config.xml"
+    key_pem = cfg_dir / "key.pem"
+    check_file_mode_0600(config_xml)
+    check_file_mode_0600(key_pem)
+    try:
+        tree = ET.parse(config_xml)
+    except (OSError, ET.ParseError) as exc:
+        raise SyncthingError(f"Could not parse {config_xml}: {exc}") from exc
+    root = tree.getroot()
+    gui = root.find("gui")
+    if gui is None:
+        raise SyncthingError(f"Missing <gui> element in {config_xml}.")
+    address = (gui.findtext("address") or "").strip()
+    apikey = (gui.findtext("apikey") or "").strip()
+    if address != EXPECTED_GUI_ADDRESS:
+        raise SyncthingError(
+            f"Syncthing GUI address in {config_xml} is {address!r}; required {EXPECTED_GUI_ADDRESS!r}."
+        )
+    if not apikey:
+        raise SyncthingError(f"Missing <apikey> in {config_xml}.")
+    return address, apikey
+
+
+class SyncthingAPIError(SyncthingError):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+class SyncthingClient:
+    def __init__(self, api_key: str, *, host: str = "127.0.0.1", port: int = 8384, timeout: int = 10):
+        self._api_key = api_key
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+
+    def _connect(self) -> http.client.HTTPConnection:
+        return http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+
+    def request(self, method: str, path: str, body: object | None = None) -> tuple[int, object]:
+        headers = {"X-API-Key": self._api_key}
+        payload: bytes | None = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        conn = self._connect()
+        try:
+            conn.request(method, path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            status = resp.status
+        except OSError as exc:
+            raise SyncthingError(
+                f"Syncthing service is not reachable on {EXPECTED_GUI_ADDRESS} ({exc}). "
+                f"Start it with: {service_start_hint()}"
+            ) from exc
+        finally:
+            conn.close()
+        text = raw.decode("utf-8", errors="replace").strip()
+        if not text:
+            return status, None
+        try:
+            return status, json.loads(text)
+        except json.JSONDecodeError:
+            return status, text
+
+    def get_json(self, path: str) -> object:
+        status, data = self.request("GET", path)
+        if status != 200:
+            raise SyncthingAPIError(status, f"GET {path} returned HTTP {status}: {data}")
+        return data
+
+    def get_optional_json(self, path: str) -> object | None:
+        status, data = self.request("GET", path)
+        if status == 404:
+            return None
+        if status != 200:
+            raise SyncthingAPIError(status, f"GET {path} returned HTTP {status}: {data}")
+        return data
+
+    def post_json(self, path: str, body: object) -> object:
+        status, data = self.request("POST", path, body=body)
+        if status not in (200, 201, 204):
+            raise SyncthingAPIError(status, f"POST {path} returned HTTP {status}: {data}")
+        return data
+
+    def put_json(self, path: str, body: object) -> object:
+        status, data = self.request("PUT", path, body=body)
+        if status not in (200, 201, 204):
+            raise SyncthingAPIError(status, f"PUT {path} returned HTTP {status}: {data}")
+        return data
+
+    def patch_json(self, path: str, body: object) -> object:
+        status, data = self.request("PATCH", path, body=body)
+        if status not in (200, 201, 204):
+            raise SyncthingAPIError(status, f"PATCH {path} returned HTTP {status}: {data}")
+        return data
+
+
+def connect_verified_client() -> tuple[SyncthingClient, dict[str, object]]:
+    """Run all preconditions (binary version, file modes, GUI address, API version)."""
+    check_binary_version()
+    cfg_dir = syncthing_config_dir()
+    _address, api_key = read_syncthing_config(cfg_dir)
+    client = SyncthingClient(api_key)
+    version_obj = client.get_json("/rest/system/version")
+    if not isinstance(version_obj, dict):
+        raise SyncthingError("Unexpected /rest/system/version response from Syncthing.")
+    api_ver = parse_version(str(version_obj.get("version", "")))
+    if api_ver is None:
+        raise SyncthingError(f"Could not parse running Syncthing version: {version_obj.get('version')!r}")
+    if api_ver < MIN_SYNCTHING_VERSION:
+        raise SyncthingError(
+            f"Running Syncthing {format_version(api_ver)} is older than required "
+            f"{format_version(MIN_SYNCTHING_VERSION)}; refusing to proceed."
+        )
+    gui_obj = client.get_json("/rest/config/gui")
+    if not isinstance(gui_obj, dict) or str(gui_obj.get("address", "")).strip() != EXPECTED_GUI_ADDRESS:
+        raise SyncthingError(
+            f"Running Syncthing GUI address is {gui_obj.get('address') if isinstance(gui_obj, dict) else gui_obj!r}; "
+            f"required {EXPECTED_GUI_ADDRESS!r}."
+        )
+    status_obj = client.get_json("/rest/system/status")
+    if not isinstance(status_obj, dict) or not status_obj.get("myID"):
+        raise SyncthingError("Could not read this machine's device ID from /rest/system/status.")
+    return client, status_obj
+
+
+def normalize_for_compare(path_str: str) -> str:
+    resolved = os.path.realpath(path_str)
+    if platform.system() == "Darwin":
+        return resolved.lower()
+    return resolved
+
+
+def is_same_or_inside(child: str, parent: str) -> bool:
+    parent_clean = parent.rstrip("/") or "/"
+    child_clean = child.rstrip("/") or "/"
+    if child_clean == parent_clean:
+        return True
+    if parent_clean == "/":
+        return child_clean.startswith("/")
+    return child_clean.startswith(parent_clean + "/")
+
+
+def paths_overlap(a: str, b: str) -> bool:
+    return is_same_or_inside(a, b) or is_same_or_inside(b, a)
+
+
+def validate_obsidian_vault_path(
+    saved_path: str | None,
+    *,
+    other_folders: list[dict[str, object]] | None = None,
+) -> tuple[bool, str, str | None]:
+    """Validate saved vault path against core/docs/syncthing.md rules.
+
+    Returns (ok, reason, resolved_absolute_path).
+    Never creates directories or modifies files.
+    """
+    if saved_path is None:
+        return False, "no vault path is saved for this machine", None
+    if saved_path == "none":
+        return False, "saved vault choice is none", None
+    if not os.path.isabs(saved_path):
+        return False, f"saved vault path is not absolute: {saved_path}", None
+
+    home_raw = str(Path.home())
+    home_cmp = normalize_for_compare(home_raw)
+    shared_cmp = normalize_for_compare(os.path.join(home_raw, "Shared"))
+    icloud_cmp = normalize_for_compare(os.path.join(home_raw, "Library", "Mobile Documents"))
+    saved_real = os.path.realpath(saved_path)
+    saved_cmp = normalize_for_compare(saved_path)
+
+    if saved_cmp == home_cmp or not is_same_or_inside(saved_cmp, home_cmp):
+        return False, f"saved vault path must be inside {home_raw} (and not home itself): {saved_path}", None
+
+    if paths_overlap(saved_cmp, shared_cmp):
+        return False, f"saved vault path cannot be, contain, or sit inside ~/Shared: {saved_path}", None
+
+    if is_same_or_inside(saved_cmp, icloud_cmp):
+        return False, f"saved vault path cannot be inside iCloud Drive (~/Library/Mobile Documents): {saved_path}", None
+
+    if other_folders:
+        for folder in other_folders:
+            fid = str(folder.get("id", ""))
+            if fid == FOLDER_OBSIDIAN:
+                continue
+            fpath = str(folder.get("path", "")).strip()
+            if not fpath:
+                continue
+            if paths_overlap(saved_cmp, normalize_for_compare(fpath)):
+                return (
+                    False,
+                    f"saved vault path overlaps Syncthing folder {fid!r} ({fpath}): {saved_path}",
+                    None,
+                )
+
+    if not os.path.exists(saved_path):
+        return False, f"saved vault folder is missing: {saved_path}", None
+    if not os.path.isdir(saved_path):
+        return False, f"saved vault path is not a directory: {saved_path}", None
+    if not os.path.isdir(os.path.join(saved_path, ".obsidian")):
+        return False, f"saved vault path has no .obsidian directory: {saved_path}", None
+
+    return True, "ok", saved_real
+
+
+def inspect_stignore(vault_path: str) -> tuple[bool, list[str]]:
+    """Read-only check whether the three required anchored patterns precede any ! line."""
+    stignore = Path(vault_path) / ".stignore"
+    try:
+        st = os.lstat(stignore)
+    except FileNotFoundError:
+        return False, list(OBSIDIAN_STIGNORE_LINES)
+    except OSError:
+        return False, list(OBSIDIAN_STIGNORE_LINES)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False, list(OBSIDIAN_STIGNORE_LINES)
+    try:
+        lines = stignore.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False, list(OBSIDIAN_STIGNORE_LINES)
+
+    seen_before_bang: set[str] = set()
+    for raw in lines:
+        stripped = raw.strip()
+        if stripped.startswith("!"):
+            break
+        if stripped in OBSIDIAN_STIGNORE_LINES:
+            seen_before_bang.add(stripped)
+    missing = [line for line in OBSIDIAN_STIGNORE_LINES if line not in seen_before_bang]
+    return len(missing) == 0, missing
+
+
+def ensure_stignore(vault_path: str) -> bool:
+    """Write the three required ignore lines at the top of <vault>/.stignore.
+
+    Preserves all existing user lines below them. Never creates the vault directory.
+    Returns True if the file was created or updated, False if already satisfied.
+    """
+    if not os.path.isdir(vault_path) or not os.path.isdir(os.path.join(vault_path, ".obsidian")):
+        raise SyncthingError(f"Refusing to write .stignore: vault directory is missing or invalid: {vault_path}")
+
+    stignore = Path(vault_path) / ".stignore"
+    existing_text = ""
+    existing_mode = 0o644
+    try:
+        st = os.lstat(stignore)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise SyncthingError(f"Refusing to write {stignore}: not a regular file.")
+        existing_mode = stat.S_IMODE(st.st_mode)
+        existing_text = stignore.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        pass
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SyncthingError(f"Could not read {stignore}: {exc}") from exc
+
+    ok, missing = inspect_stignore(vault_path)
+    if ok:
+        return False
+
+    prefix = "\n".join(missing) + "\n"
+    if existing_text:
+        new_text = prefix + existing_text
+        if not new_text.endswith("\n"):
+            new_text += "\n"
+    else:
+        new_text = prefix
+
+    fd, tmp_name = tempfile.mkstemp(dir=vault_path, prefix=".stignore.groundwork.")
+    try:
+        os.fchmod(fd, existing_mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(new_text)
+        os.replace(tmp_name, stignore)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return True
+
+
+def is_trashcan_zero(versioning: object) -> bool:
+    if not isinstance(versioning, dict):
+        return False
+    if versioning.get("type") != "trashcan":
+        return False
+    params = versioning.get("params")
+    if not isinstance(params, dict):
+        return False
+    return str(params.get("cleanoutDays", "")) == "0"
+
+
+def folder_has_device(folder: dict[str, object], device_id: str) -> bool:
+    devices = folder.get("devices")
+    if not isinstance(devices, list):
+        return False
+    for dev in devices:
+        if isinstance(dev, dict) and dev.get("deviceID") == device_id:
+            return True
+    return False
+
+
+def make_folder_device_entry(client: SyncthingClient, device_id: str) -> dict[str, object]:
+    default_dev = client.get_json("/rest/config/defaults/device")
+    if not isinstance(default_dev, dict):
+        return {"deviceID": device_id}
+    entry = dict(default_dev)
+    entry["deviceID"] = device_id
+    return entry
+
+
+def ensure_shared_folder(
+    client: SyncthingClient,
+    *,
+    folder_id: str,
+    label: str,
+    expected_path: str,
+    device_id: str,
+    trashcan: bool,
+) -> None:
+    folder = client.get_optional_json(f"/rest/config/folders/{urllib.parse.quote(folder_id, safe='')}")
+    if folder is None:
+        default_folder = client.get_json("/rest/config/defaults/folder")
+        if not isinstance(default_folder, dict):
+            raise SyncthingError("Unexpected /rest/config/defaults/folder response.")
+        new_folder = dict(default_folder)
+        new_folder["id"] = folder_id
+        new_folder["label"] = label
+        new_folder["path"] = expected_path
+        devices = list(new_folder.get("devices", [])) if isinstance(new_folder.get("devices"), list) else []
+        if not any(isinstance(d, dict) and d.get("deviceID") == device_id for d in devices):
+            devices.append(make_folder_device_entry(client, device_id))
+        new_folder["devices"] = devices
+        if trashcan:
+            new_folder["versioning"] = dict(TRASHCAN_VERSIONING)
+        client.post_json("/rest/config/folders", new_folder)
+        return
+
+    if not isinstance(folder, dict):
+        raise SyncthingError(f"Unexpected folder object for {folder_id}.")
+    stored_path = str(folder.get("path", ""))
+    if normalize_for_compare(stored_path) != normalize_for_compare(expected_path):
+        raise SyncthingError(
+            f"Folder {folder_id} is stored at {stored_path!r}, expected {expected_path!r}; "
+            "refusing to retarget."
+        )
+    changed = False
+    updated = dict(folder)
+    if not folder_has_device(updated, device_id):
+        devices = list(updated.get("devices", [])) if isinstance(updated.get("devices"), list) else []
+        devices.append(make_folder_device_entry(client, device_id))
+        updated["devices"] = devices
+        changed = True
+    if trashcan and not is_trashcan_zero(updated.get("versioning")):
+        updated["versioning"] = dict(TRASHCAN_VERSIONING)
+        changed = True
+    if changed:
+        client.put_json(f"/rest/config/folders/{urllib.parse.quote(folder_id, safe='')}", updated)
+
+
+def prompt_obsidian_vault_if_interactive(other_folders: list[dict[str, object]]) -> str | None:
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print(
+            "Syncthing: no saved Obsidian vault path and no interactive terminal; skipping groundwork-obsidian."
+        )
+        print("  Save a vault path: groundwork-syncthing-pair obsidian-vault PATH")
+        print("  Or opt out:        groundwork-syncthing-pair obsidian-vault --none")
+        return None
+
+    print("No Obsidian vault path is saved for Syncthing on this machine.")
+    print("Enter the absolute path to your Obsidian vault (outside ~/Shared and iCloud Drive),")
+    print("or type 'none' if this machine has no vault to sync:")
+    try:
+        answer = input("Obsidian vault path (or 'none'): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\nSkipped groundwork-obsidian (no answer saved).")
+        return None
+    if not answer:
+        print("No answer entered; skipping groundwork-obsidian (nothing saved).")
+        return None
+    if answer.lower() == "none":
+        data = load_state()
+        data[OBSIDIAN_VAULT_KEY] = "none"
+        save_state(data)
+        return "none"
+    expanded = os.path.expanduser(answer)
+    ok, reason, resolved = validate_obsidian_vault_path(expanded, other_folders=other_folders)
+    if not ok or not resolved:
+        print(f"Skipping groundwork-obsidian ({reason}); nothing saved.")
+        return None
+    data = load_state()
+    data[OBSIDIAN_VAULT_KEY] = resolved
+    save_state(data)
+    return resolved
+
+
+def cmd_show() -> int:
+    syncthing_bin, _ver = check_binary_version()
+    for args in ([syncthing_bin, "device-id"], [syncthing_bin, "--device-id"]):
+        try:
+            proc = run_command(args, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        candidate = proc.stdout.strip()
+        if proc.returncode == 0 and DEVICE_ID_RE.match(candidate):
+            print(candidate)
+            return 0
+    _client, status_obj = connect_verified_client()
+    print(str(status_obj["myID"]))
+    return 0
+
+
+def cmd_obsidian_vault(args: argparse.Namespace) -> int:
+    modes = sum(bool(x) for x in (args.path is not None, args.none, args.clear))
+    if modes != 1:
+        raise SyncthingError(
+            "Specify exactly one of PATH, --none, or --clear."
+        )
+    if args.clear:
+        data = load_state()
+        if OBSIDIAN_VAULT_KEY in data:
+            del data[OBSIDIAN_VAULT_KEY]
+            save_state(data)
+        print(f"Cleared {OBSIDIAN_VAULT_KEY}.")
+        return 0
+    if args.none:
+        data = load_state()
+        data[OBSIDIAN_VAULT_KEY] = "none"
+        save_state(data)
+        print(f"Saved {OBSIDIAN_VAULT_KEY} = none.")
+        return 0
+
+    raw_path = args.path
+    other_folders: list[dict[str, object]] | None = None
+    try:
+        client, _status = connect_verified_client()
+        folders = client.get_json("/rest/config/folders")
+        if isinstance(folders, list):
+            other_folders = [f for f in folders if isinstance(f, dict)]
+    except SyncthingError:
+        other_folders = None
+
+    ok, reason, resolved = validate_obsidian_vault_path(raw_path, other_folders=other_folders)
+    if not ok or not resolved:
+        raise SyncthingError(f"Cannot save Obsidian vault path: {reason}")
+    data = load_state()
+    data[OBSIDIAN_VAULT_KEY] = resolved
+    save_state(data)
+    print(f"Saved {OBSIDIAN_VAULT_KEY} = {resolved}")
+    return 0
+
+
+def cmd_add(args: argparse.Namespace) -> int:
+    device_id = args.device_id.strip().upper()
+    name = args.name.strip()
+    magicdns = args.magicdns.strip()
+
+    if not DEVICE_ID_RE.match(device_id):
+        raise SyncthingError(f"Malformed Syncthing device ID: {args.device_id!r}")
+    if not name:
+        raise SyncthingError("--name must not be empty.")
+    if not magicdns or not MAGICDNS_RE.match(magicdns):
+        raise SyncthingError(f"Invalid MagicDNS name: {args.magicdns!r}")
+
+    client, status_obj = connect_verified_client()
+    my_id = str(status_obj["myID"]).strip().upper()
+    if device_id == my_id:
+        raise SyncthingError("Refusing to pair this machine's own device ID.")
+
+    # Step 5: add or converge peer device (never setting autoAcceptFolders or introducer).
+    desired_addresses = [f"tcp://{magicdns}:22000", f"quic://{magicdns}:22000"]
+    encoded_id = urllib.parse.quote(device_id, safe="")
+    existing_dev = client.get_optional_json(f"/rest/config/devices/{encoded_id}")
+    if existing_dev is None:
+        default_dev = client.get_json("/rest/config/defaults/device")
+        if not isinstance(default_dev, dict):
+            raise SyncthingError("Unexpected /rest/config/defaults/device response.")
+        new_dev = dict(default_dev)
+        new_dev["deviceID"] = device_id
+        new_dev["name"] = name
+        new_dev["addresses"] = desired_addresses
+        new_dev["allowedNetworks"] = list(TAILSCALE_ALLOWED_NETWORKS)
+        new_dev["autoAcceptFolders"] = False
+        new_dev["introducer"] = False
+        client.post_json("/rest/config/devices", new_dev)
+    else:
+        if not isinstance(existing_dev, dict):
+            raise SyncthingError("Unexpected device object from Syncthing.")
+        needs_update = (
+            existing_dev.get("deviceID") != device_id
+            or existing_dev.get("name") != name
+            or list(existing_dev.get("addresses") or []) != desired_addresses
+            or list(existing_dev.get("allowedNetworks") or []) != TAILSCALE_ALLOWED_NETWORKS
+            or bool(existing_dev.get("autoAcceptFolders"))
+            or bool(existing_dev.get("introducer"))
+        )
+        if needs_update:
+            updated_dev = dict(existing_dev)
+            updated_dev["deviceID"] = device_id
+            updated_dev["name"] = name
+            updated_dev["addresses"] = desired_addresses
+            updated_dev["allowedNetworks"] = list(TAILSCALE_ALLOWED_NETWORKS)
+            updated_dev["autoAcceptFolders"] = False
+            updated_dev["introducer"] = False
+            client.put_json(f"/rest/config/devices/{encoded_id}", updated_dev)
+
+    # Step 6: groundwork-shared and groundwork-freetube
+    home_str = str(Path.home())
+    ensure_shared_folder(
+        client,
+        folder_id=FOLDER_SHARED,
+        label="Shared",
+        expected_path=os.path.join(home_str, "Shared"),
+        device_id=device_id,
+        trashcan=False,
+    )
+    ensure_shared_folder(
+        client,
+        folder_id=FOLDER_FREETUBE,
+        label="FreeTube",
+        expected_path=os.path.join(home_str, "Shared", "FreeTube"),
+        device_id=device_id,
+        trashcan=True,
+    )
+
+    # Step 7: groundwork-obsidian
+    all_folders_raw = client.get_json("/rest/config/folders")
+    other_folders = [f for f in all_folders_raw if isinstance(f, dict)] if isinstance(all_folders_raw, list) else []
+
+    saved_vault = get_saved_obsidian_vault()
+    if saved_vault is None:
+        saved_vault = prompt_obsidian_vault_if_interactive(other_folders)
+
+    ok, reason, resolved_vault = validate_obsidian_vault_path(saved_vault, other_folders=other_folders)
+    if not ok or not resolved_vault:
+        print(f"Skipping {FOLDER_OBSIDIAN}: {reason} (saved: {saved_vault if saved_vault is not None else '<unset>'}).")
+    else:
+        existing_obs = client.get_optional_json(f"/rest/config/folders/{FOLDER_OBSIDIAN}")
+        if existing_obs is None:
+            # Write .stignore BEFORE adding the folder and BEFORE the first scan.
+            ensure_stignore(resolved_vault)
+            default_folder = client.get_json("/rest/config/defaults/folder")
+            if not isinstance(default_folder, dict):
+                raise SyncthingError("Unexpected /rest/config/defaults/folder response.")
+            new_obs = dict(default_folder)
+            new_obs["id"] = FOLDER_OBSIDIAN
+            new_obs["label"] = "Obsidian"
+            new_obs["path"] = resolved_vault
+            new_obs["type"] = "receiveonly"
+            new_obs["versioning"] = dict(TRASHCAN_VERSIONING)
+            devices = list(new_obs.get("devices", [])) if isinstance(new_obs.get("devices"), list) else []
+            if not any(isinstance(d, dict) and d.get("deviceID") == device_id for d in devices):
+                devices.append(make_folder_device_entry(client, device_id))
+            new_obs["devices"] = devices
+            client.post_json("/rest/config/folders", new_obs)
+            print(f"Added {FOLDER_OBSIDIAN} (receiveonly) at {resolved_vault}.")
+        else:
+            if not isinstance(existing_obs, dict):
+                raise SyncthingError(f"Unexpected folder object for {FOLDER_OBSIDIAN}.")
+            stored_path = str(existing_obs.get("path", ""))
+            if normalize_for_compare(stored_path) != normalize_for_compare(resolved_vault):
+                raise SyncthingError(
+                    f"Folder {FOLDER_OBSIDIAN} is stored at {stored_path!r}, which differs from "
+                    f"saved vault path {resolved_vault!r}; refusing to retarget."
+                )
+            ensure_stignore(resolved_vault)
+            changed = False
+            updated_obs = dict(existing_obs)
+            if not folder_has_device(updated_obs, device_id):
+                devices = list(updated_obs.get("devices", [])) if isinstance(updated_obs.get("devices"), list) else []
+                devices.append(make_folder_device_entry(client, device_id))
+                updated_obs["devices"] = devices
+                changed = True
+            if not is_trashcan_zero(updated_obs.get("versioning")):
+                updated_obs["versioning"] = dict(TRASHCAN_VERSIONING)
+                changed = True
+            if changed:
+                client.put_json(f"/rest/config/folders/{FOLDER_OBSIDIAN}", updated_obs)
+
+    # Step 8: success line (no API key, cert, or key.pem).
+    print(f"Paired {name}. Run 'groundwork-syncthing-pair add' on {name} with this machine's device ID.")
+    return 0
+
+
+def cmd_apply_obsidian() -> int:
+    """Idempotent post-apply maintenance for groundwork-obsidian.
+
+    Never adds groundwork-obsidian at install, never changes its type, never
+    pauses it, and never creates, moves, or merges vault files.
+    """
+    saved_vault = get_saved_obsidian_vault()
+    if saved_vault is None:
+        print(
+            "Syncthing: no Obsidian vault saved yet; skipping groundwork-obsidian. "
+            "Set one with: groundwork-syncthing-pair obsidian-vault PATH (or --none)."
+        )
+        return 0
+    if saved_vault == "none":
+        print("Syncthing: Obsidian vault sync is opted out (none); skipping groundwork-obsidian.")
+        return 0
+
+    try:
+        client, _status = connect_verified_client()
+    except SyncthingError as exc:
+        print(f"Syncthing: skipping groundwork-obsidian apply ({exc}).")
+        return 0
+
+    existing_obs = client.get_optional_json(f"/rest/config/folders/{FOLDER_OBSIDIAN}")
+    if existing_obs is None:
+        # Contract: apply never adds groundwork-obsidian at install; pairing adds it.
+        ok, reason, _resolved = validate_obsidian_vault_path(saved_vault)
+        if not ok:
+            print(f"Syncthing: skipping {FOLDER_OBSIDIAN} ({reason}; saved: {saved_vault}).")
+        else:
+            print(
+                f"Syncthing: {FOLDER_OBSIDIAN} is not paired yet; run 'groundwork-syncthing-pair add' to share it."
+            )
+        return 0
+
+    all_folders_raw = client.get_json("/rest/config/folders")
+    other_folders = [f for f in all_folders_raw if isinstance(f, dict)] if isinstance(all_folders_raw, list) else []
+    ok, reason, resolved_vault = validate_obsidian_vault_path(saved_vault, other_folders=other_folders)
+    if not ok or not resolved_vault:
+        print(f"Syncthing: skipping {FOLDER_OBSIDIAN} ({reason}; saved: {saved_vault}).")
+        return 0
+
+    if not isinstance(existing_obs, dict):
+        raise SyncthingError(f"Unexpected folder object for {FOLDER_OBSIDIAN}.")
+    stored_path = str(existing_obs.get("path", ""))
+    if normalize_for_compare(stored_path) != normalize_for_compare(resolved_vault):
+        raise SyncthingError(
+            f"Folder {FOLDER_OBSIDIAN} is stored at {stored_path!r}, which differs from "
+            f"saved vault path {resolved_vault!r}; refusing to retarget."
+        )
+
+    wrote_stignore = ensure_stignore(resolved_vault)
+    patched_versioning = False
+    if not is_trashcan_zero(existing_obs.get("versioning")):
+        client.patch_json(
+            f"/rest/config/folders/{FOLDER_OBSIDIAN}",
+            {"versioning": dict(TRASHCAN_VERSIONING)},
+        )
+        patched_versioning = True
+
+    if wrote_stignore or patched_versioning:
+        print(f"Syncthing: converged {FOLDER_OBSIDIAN} at {resolved_vault}.")
+    else:
+        print(f"Syncthing: {FOLDER_OBSIDIAN} is already converged at {resolved_vault}.")
+    return 0
+
+
+def is_live_global_copy(global_obj: object) -> bool:
+    if not isinstance(global_obj, dict):
+        return False
+    name = global_obj.get("name")
+    if not isinstance(name, str) or not name:
+        return False
+    return (not bool(global_obj.get("deleted"))) and (not bool(global_obj.get("invalid")))
+
+
+def cmd_obsidian_promote() -> int:
+    # Step 1: preconditions, saved path rules, folder exists with matching path.
+    client, status_obj = connect_verified_client()
+    my_id = str(status_obj["myID"]).strip().upper()
+
+    all_folders_raw = client.get_json("/rest/config/folders")
+    other_folders = [f for f in all_folders_raw if isinstance(f, dict)] if isinstance(all_folders_raw, list) else []
+    saved_vault = get_saved_obsidian_vault()
+    ok, reason, resolved_vault = validate_obsidian_vault_path(saved_vault, other_folders=other_folders)
+    if not ok or not resolved_vault:
+        raise SyncthingError(f"Cannot promote {FOLDER_OBSIDIAN}: {reason}")
+
+    folder = client.get_optional_json(f"/rest/config/folders/{FOLDER_OBSIDIAN}")
+    if not isinstance(folder, dict):
+        raise SyncthingError(
+            f"Folder {FOLDER_OBSIDIAN} does not exist in Syncthing. Pair a peer first with 'groundwork-syncthing-pair add'."
+        )
+    stored_path = str(folder.get("path", ""))
+    if normalize_for_compare(stored_path) != normalize_for_compare(resolved_vault):
+        raise SyncthingError(
+            f"Folder {FOLDER_OBSIDIAN} is stored at {stored_path!r}, which differs from "
+            f"saved vault path {resolved_vault!r}; refusing to promote."
+        )
+    folder_type = str(folder.get("type", ""))
+    if folder_type == "sendreceive":
+        print(f"{FOLDER_OBSIDIAN} is already sendreceive; nothing changed.")
+        return 0
+    if folder_type != "receiveonly":
+        raise SyncthingError(f"Expected {FOLDER_OBSIDIAN} type 'receiveonly', found {folder_type!r}.")
+
+    # Step 2: completion 100, status idle / needTotalItems 0 / pullErrors 0, >=1 peer connected.
+    completion = client.get_json(f"/rest/db/completion?folder={FOLDER_OBSIDIAN}")
+    comp_val = completion.get("completion") if isinstance(completion, dict) else None
+    if comp_val != 100:
+        raise SyncthingError(
+            f"{FOLDER_OBSIDIAN} local completion is {comp_val!r} (must be 100 before promoting)."
+        )
+
+    db_status = client.get_json(f"/rest/db/status?folder={FOLDER_OBSIDIAN}")
+    if not isinstance(db_status, dict):
+        raise SyncthingError(f"Unexpected /rest/db/status response for {FOLDER_OBSIDIAN}.")
+    state = str(db_status.get("state", ""))
+    need_total = int(db_status.get("needTotalItems", 0) or 0)
+    pull_errors = int(db_status.get("pullErrors", 0) or 0)
+    global_files = int(db_status.get("globalFiles", 0) or 0)
+    if state != "idle" or need_total != 0 or pull_errors != 0:
+        raise SyncthingError(
+            f"{FOLDER_OBSIDIAN} is not ready to promote (state={state!r}, "
+            f"needTotalItems={need_total}, pullErrors={pull_errors})."
+        )
+
+    connections_obj = client.get_json("/rest/system/connections")
+    conn_map = connections_obj.get("connections", {}) if isinstance(connections_obj, dict) else {}
+    all_devices_raw = client.get_json("/rest/config/devices")
+    device_names: dict[str, str] = {}
+    if isinstance(all_devices_raw, list):
+        for dev in all_devices_raw:
+            if isinstance(dev, dict) and dev.get("deviceID"):
+                did = str(dev["deviceID"]).upper()
+                device_names[did] = str(dev.get("name") or did)
+
+    peer_ids: list[str] = []
+    for dev in folder.get("devices") or []:
+        if isinstance(dev, dict) and dev.get("deviceID"):
+            did = str(dev["deviceID"]).upper()
+            if did != my_id:
+                peer_ids.append(did)
+
+    connected_peers: list[str] = []
+    disconnected_peers: list[str] = []
+    for pid in peer_ids:
+        info = conn_map.get(pid) if isinstance(conn_map, dict) else None
+        if isinstance(info, dict) and info.get("connected") is True:
+            connected_peers.append(pid)
+        else:
+            disconnected_peers.append(pid)
+
+    for pid in disconnected_peers:
+        print(f"Peer not connected: {device_names.get(pid, pid)}")
+    if not connected_peers:
+        raise SyncthingError(
+            f"At least one peer sharing {FOLDER_OBSIDIAN} must be connected before promoting."
+        )
+
+    # Step 3: page through /rest/db/localchanged and classify each entry.
+    perpage = 65536
+    page = 1
+    entries: list[dict[str, object]] = []
+    while True:
+        payload = client.get_json(
+            f"/rest/db/localchanged?folder={FOLDER_OBSIDIAN}&page={page}&perpage={perpage}"
+        )
+        batch = payload.get("files", []) if isinstance(payload, dict) else []
+        if not isinstance(batch, list):
+            raise SyncthingError("Unexpected /rest/db/localchanged response.")
+        for item in batch:
+            if isinstance(item, dict):
+                entries.append(item)
+        if len(batch) < perpage:
+            break
+        page += 1
+
+    new_files: list[str] = []
+    changed_files: list[str] = []
+    deleted_files: list[str] = []
+
+    for entry in entries:
+        rel_name = str(entry.get("name", ""))
+        if not rel_name:
+            continue
+        is_deleted = bool(entry.get("deleted"))
+        file_info = client.get_json(
+            f"/rest/db/file?folder={FOLDER_OBSIDIAN}&file={urllib.parse.quote(rel_name, safe='')}"
+        )
+        global_obj = file_info.get("global") if isinstance(file_info, dict) else None
+        live = is_live_global_copy(global_obj)
+        if not is_deleted and not live:
+            new_files.append(rel_name)
+        elif not is_deleted and live:
+            changed_files.append(rel_name)
+        elif is_deleted and live:
+            deleted_files.append(rel_name)
+        # Local-only deletion (is_deleted and not live): omitted from every class, prompt, and count.
+
+    print(f"Local changes in {FOLDER_OBSIDIAN}:")
+    print(f"  new:     {len(new_files)}")
+    for path in new_files:
+        print(f"    + {path}")
+    print(f"  changed: {len(changed_files)}")
+    for path in changed_files:
+        print(f"    ~ {path}")
+    print(f"  deleted: {len(deleted_files)}")
+    for path in deleted_files:
+        print(f"    - {path}")
+
+    # Step 4: no changes -> promote directly.
+    if not (new_files or changed_files or deleted_files):
+        client.patch_json(f"/rest/config/folders/{FOLDER_OBSIDIAN}", {"type": "sendreceive"})
+        print(f"Promoted {FOLDER_OBSIDIAN} to sendreceive (no local changes to merge).")
+        return 0
+
+    # Step 5: explain consequences and require explicit typed 'yes' on a TTY.
+    print()
+    print("Promoting to sendreceive will send these changes to every paired machine sharing this vault:")
+    print("  - New files are added on every paired machine.")
+    print("  - Changed files replace that note on every paired machine.")
+    print("  - Deleted files delete that note on every paired machine.")
+    print("  Each machine keeps the copy it lost once in its own trash can (.stversions).")
+    print("  Concurrent edits create *.sync-conflict-* copies (older mtime), which also sync.")
+    if global_files > 0:
+        print("Another machine is already a source (globalFiles > 0): promoting now merges two vaults.")
+        prompt_text = "Type 'yes' to merge and promote groundwork-obsidian to sendreceive: "
+    else:
+        print("This machine will become the source (globalFiles == 0).")
+        print("Confirm that no other machine has already been promoted for this vault.")
+        prompt_text = "Type 'yes' to make this machine the source and promote to sendreceive: "
+
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("No interactive terminal; leaving groundwork-obsidian as receiveonly.", file=sys.stderr)
+        return 1
+    try:
+        reply = input(prompt_text).strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\nCancelled; groundwork-obsidian remains receiveonly.", file=sys.stderr)
+        return 1
+    if reply != "yes":
+        print("Did not receive 'yes'; groundwork-obsidian remains receiveonly.", file=sys.stderr)
+        return 1
+
+    client.patch_json(f"/rest/config/folders/{FOLDER_OBSIDIAN}", {"type": "sendreceive"})
+    print(f"Promoted {FOLDER_OBSIDIAN} to sendreceive.")
+    return 0
+
+
+def cmd_status() -> int:
+    """Read-only status report for Syncthing and groundwork-obsidian."""
+    syncthing_bin = shutil.which("syncthing")
+    if syncthing_bin:
+        try:
+            proc = run_command([syncthing_bin, "--version"], timeout=10)
+            ver = parse_version(proc.stdout) if proc.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired):
+            ver = None
+        if ver is None:
+            print(f"warn  syncthing binary at {syncthing_bin} did not report a readable version")
+        elif ver < MIN_SYNCTHING_VERSION:
+            print(
+                f"FAIL  syncthing {format_version(ver)} at {syncthing_bin} is older than "
+                f"{format_version(MIN_SYNCTHING_VERSION)}"
+            )
+        else:
+            print(f"ok    syncthing {format_version(ver)} ({syncthing_bin})")
+    else:
+        print("note  syncthing is not installed on PATH")
+
+    if os.environ.get("STGUIADDRESS"):
+        print("warn  STGUIADDRESS is set in the environment; unset it so config.xml owns the GUI address")
+
+    try:
+        saved_vault = get_saved_obsidian_vault()
+    except SyncthingError as exc:
+        print(f"warn  saved Obsidian vault state unreadable: {exc}")
+        saved_vault = None
+
+    if saved_vault is None:
+        print("note  saved Obsidian vault: unset (set with: groundwork-syncthing-pair obsidian-vault PATH or --none)")
+    elif saved_vault == "none":
+        print("ok    saved Obsidian vault: none (opted out on this machine)")
+    else:
+        print(f"note  saved Obsidian vault: {saved_vault}")
+
+    cfg_dir = syncthing_config_dir()
+    client: SyncthingClient | None = None
+    all_folders: list[dict[str, object]] = []
+    try:
+        _addr, api_key = read_syncthing_config(cfg_dir)
+        client = SyncthingClient(api_key)
+        status_obj = client.get_json("/rest/system/status")
+        my_id = str(status_obj.get("myID", "")) if isinstance(status_obj, dict) else ""
+        print(f"ok    service reachable on {EXPECTED_GUI_ADDRESS} (config: {cfg_dir})")
+        folders_raw = client.get_json("/rest/config/folders")
+        if isinstance(folders_raw, list):
+            all_folders = [f for f in folders_raw if isinstance(f, dict)]
+    except SyncthingError as exc:
+        print(f"note  service/config not ready: {exc}")
+        my_id = ""
+
+    if saved_vault not in (None, "none"):
+        ok, reason, resolved = validate_obsidian_vault_path(saved_vault, other_folders=all_folders or None)
+        if ok and resolved:
+            print(f"ok    Obsidian vault path valid: {resolved}")
+            st_ok, st_missing = inspect_stignore(resolved)
+            if st_ok:
+                print(f"ok    {resolved}/.stignore has all required Obsidian ignore lines")
+            else:
+                print(f"warn  {resolved}/.stignore is missing: {', '.join(st_missing)}")
+        else:
+            print(f"warn  Obsidian vault path skipped: {reason}")
+
+    if client is None:
+        return 0
+
+    folder_by_id = {str(f.get("id", "")): f for f in all_folders}
+    for fid in (FOLDER_SHARED, FOLDER_FREETUBE):
+        if fid in folder_by_id:
+            print(f"ok    folder {fid}: {folder_by_id[fid].get('path')}")
+        else:
+            print(f"note  folder {fid}: not configured")
+
+    obs = folder_by_id.get(FOLDER_OBSIDIAN)
+    if obs is None:
+        print(f"note  folder {FOLDER_OBSIDIAN}: not configured (added by groundwork-syncthing-pair add)")
+        return 0
+
+    obs_path = str(obs.get("path", ""))
+    obs_type = str(obs.get("type", "unknown"))
+    obs_ver = "trashcan (cleanoutDays=0)" if is_trashcan_zero(obs.get("versioning")) else str(obs.get("versioning"))
+    peer_count = sum(
+        1
+        for d in (obs.get("devices") or [])
+        if isinstance(d, dict) and str(d.get("deviceID", "")).upper() != my_id.upper()
+    )
+    print(f"ok    folder {FOLDER_OBSIDIAN}: path={obs_path}, type={obs_type}, versioning={obs_ver}, peers={peer_count}")
+    if saved_vault not in (None, "none") and os.path.isabs(saved_vault):
+        if normalize_for_compare(obs_path) != normalize_for_compare(saved_vault):
+            print(
+                f"warn  folder {FOLDER_OBSIDIAN} stored path ({obs_path}) differs from saved vault ({saved_vault})"
+            )
+    try:
+        db_status = client.get_json(f"/rest/db/status?folder={FOLDER_OBSIDIAN}")
+        if isinstance(db_status, dict):
+            print(
+                f"note  folder {FOLDER_OBSIDIAN} state={db_status.get('state')!r}, "
+                f"globalFiles={db_status.get('globalFiles')}, "
+                f"needTotalItems={db_status.get('needTotalItems')}, "
+                f"pullErrors={db_status.get('pullErrors')}"
+            )
+    except SyncthingError as exc:
+        print(f"warn  could not read {FOLDER_OBSIDIAN} db status: {exc}")
+    return 0
+
+
+def build_parser() -> Parser:
+    parser = Parser(
+        prog="groundwork-syncthing-pair",
+        description="Pair Syncthing peers over Tailscale and manage the groundwork-obsidian vault folder.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("show", help="Print this machine's Syncthing device ID and nothing else.")
+
+    add_p = sub.add_parser("add", help="Pair a peer device and share Groundwork folders.")
+    add_p.add_argument("--device-id", required=True, help="Peer Syncthing device ID.")
+    add_p.add_argument("--name", required=True, help="Local label for the peer device.")
+    add_p.add_argument("--magicdns", required=True, help="Peer Tailscale MagicDNS name.")
+
+    vault_p = sub.add_parser("obsidian-vault", help="Save, opt out of, or clear the Obsidian vault path.")
+    vault_p.add_argument("path", nargs="?", default=None, help="Absolute path to the Obsidian vault.")
+    vault_p.add_argument("--none", action="store_true", help="Record that this machine has no Obsidian vault to sync.")
+    vault_p.add_argument("--clear", action="store_true", help="Clear the saved vault choice so setup/add asks again.")
+
+    sub.add_parser(
+        "obsidian-promote",
+        help="Promote groundwork-obsidian from receiveonly to sendreceive after reviewing local changes.",
+    )
+    sub.add_parser(
+        "apply-obsidian",
+        help="Converge .stignore and versioning for an already-paired groundwork-obsidian folder.",
+    )
+    sub.add_parser("status", help="Read-only report of Syncthing and groundwork-obsidian folder state.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    # Validate intent before any side effect or platform/service call.
+    if args.command == "obsidian-vault":
+        modes = sum(bool(x) for x in (args.path is not None, args.none, args.clear))
+        if modes != 1:
+            parser.error("obsidian-vault requires exactly one of PATH, --none, or --clear")
+
+    blocked = platform_block()
+    if blocked is not None:
+        code, message = blocked
+        print(f"groundwork-syncthing-pair: {message}", file=sys.stderr)
+        return code
+
+    try:
+        if args.command == "show":
+            return cmd_show()
+        if args.command == "obsidian-vault":
+            return cmd_obsidian_vault(args)
+        if args.command == "add":
+            return cmd_add(args)
+        if args.command == "obsidian-promote":
+            return cmd_obsidian_promote()
+        if args.command == "apply-obsidian":
+            return cmd_apply_obsidian()
+        if args.command == "status":
+            return cmd_status()
+    except SyncthingError as exc:
+        print(f"groundwork-syncthing-pair: {exc}", file=sys.stderr)
+        return 1
+    return 64
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
