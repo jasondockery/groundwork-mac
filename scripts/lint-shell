@@ -97,7 +97,36 @@ run_checks() { # bash -n + shfmt drift + ShellCheck; echoes findings, returns 1 
     st=1
   fi
   # gcc format so GitHub's problem matcher turns findings into annotations.
-  "$shellcheck_bin" --format=gcc "${files[@]}" || st=1
+  # Split ShellCheck across up to 4 parallel workers (round-robin) so large
+  # multi-file runs do not serialize on one core.
+  local workers=4
+  if ((${#files[@]} < workers)); then
+    workers=${#files[@]}
+  fi
+  if ((workers <= 1)); then
+    "$shellcheck_bin" --format=gcc "${files[@]}" || st=1
+  else
+    local tmp_sc i pid
+    local -a pids=()
+    tmp_sc="$(mktemp -d)"
+    for ((i = 0; i < workers; i++)); do
+      local -a bucket=()
+      local idx
+      for ((idx = i; idx < ${#files[@]}; idx += workers)); do
+        bucket+=("${files[$idx]}")
+      done
+      "$shellcheck_bin" --format=gcc "${bucket[@]}" >"$tmp_sc/out.$i" 2>&1 &
+      pids+=("$!")
+    done
+    for ((i = 0; i < workers; i++)); do
+      pid="${pids[$i]}"
+      if ! wait "$pid"; then
+        st=1
+      fi
+      cat "$tmp_sc/out.$i"
+    done
+    rm -rf -- "$tmp_sc"
+  fi
   return "$st"
 }
 

@@ -1240,22 +1240,50 @@ line_number() {
 
 validate_static_foundation() {
   check "common developer setup and Docker configuration merge"
-  python3 -B scripts/test-common-setup
-  python3 -B scripts/test-brave-browser
-  python3 -B scripts/test-remote-desktop
-  python3 -B tests/test_imessage_gateway.py
-  python3 -B tests/test_spotlight_exclusions.py
-  python3 -B tests/test_stay_awake.py
-  python3 -B tests/test_local_inference.py
-  python3 -B tests/test_antigravity.py
-  python3 -B tests/test_rex.py
-  python3 -B tests/test_git_filter_repo.py
-  python3 -B tests/test_claude_code_owner.py
-  python3 -B tests/test_claude_auto_handover.py
-  python3 -B tests/test_t3_indexeddb_doctor.py
-  python3 -B tests/test_commit_identity_guard.py
-  python3 -B tests/test_core_pin.py
-  python3 -B tests/test_ci_install_linux_tools.py
+  python3 -B - <<'PY'
+import concurrent.futures
+import os
+import subprocess
+import sys
+
+scripts = [
+    "scripts/test-common-setup",
+    "scripts/test-brave-browser",
+    "scripts/test-remote-desktop",
+    "tests/test_imessage_gateway.py",
+    "tests/test_spotlight_exclusions.py",
+    "tests/test_stay_awake.py",
+    "tests/test_local_inference.py",
+    "tests/test_antigravity.py",
+    "tests/test_rex.py",
+    "tests/test_git_filter_repo.py",
+    "tests/test_claude_code_owner.py",
+    "tests/test_claude_auto_handover.py",
+    "tests/test_t3_indexeddb_doctor.py",
+    "tests/test_commit_identity_guard.py",
+    "tests/test_core_pin.py",
+    "tests/test_ci_install_linux_tools.py",
+    "tests/test_docker_build_affected.py",
+]
+
+def run_one(path: str) -> tuple[str, int, str, str]:
+    proc = subprocess.run(["python3", "-B", path], capture_output=True, text=True, check=False)
+    return path, proc.returncode, proc.stdout, proc.stderr
+
+workers = max(1, min(4, os.cpu_count() or 1))
+failed = False
+with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+    for path, code, out, err in pool.map(run_one, scripts):
+        if code != 0:
+            failed = True
+            sys.stderr.write(f"=== FAILED ({code}): {path} ===\n")
+            if out:
+                sys.stderr.write(out)
+            if err:
+                sys.stderr.write(err)
+if failed:
+    raise SystemExit(1)
+PY
 
   local canonical_rows canonical_expected canonical_observed
 
@@ -18965,6 +18993,8 @@ PY
 
   shell_templates=(home/run_*.sh.tmpl home/dot_local/bin/*.tmpl)
   rendered_shell_scripts=()
+  rendered_shell_hashes="$out_dir/rendered-shell-hashes"
+  mkdir -p "$rendered_shell_hashes"
   while IFS=$'\t' read -r case_name os arch headless xcode beta game_dev password_manager release_posture; do
     [[ -n "$case_name" && "$case_name" != \#* ]] || continue
     mkdir -p "$out_dir/$case_name"
@@ -18973,7 +19003,15 @@ PY
       rendered="$out_dir/$case_name/$(basename "${script%.tmpl}")"
       render "$os" "$headless" "$arch" "$script" "$rendered" "$xcode" "$beta" "$game_dev" "$password_manager" "$release_posture"
       bash -n "$rendered"
-      rendered_shell_scripts+=("$rendered")
+      if command -v sha256sum >/dev/null 2>&1; then
+        rendered_hash="$(sha256sum "$rendered" | awk '{print $1}')"
+      else
+        rendered_hash="$(shasum -a 256 "$rendered" | awk '{print $1}')"
+      fi
+      if [[ ! -e "$rendered_shell_hashes/$rendered_hash" ]]; then
+        : >"$rendered_shell_hashes/$rendered_hash"
+        rendered_shell_scripts+=("$rendered")
+      fi
     done
 
     check "rendered zsh ($case_name)"

@@ -1001,4 +1001,37 @@ exec "$@"
             self.assertTrue(path.exists(), f'symlinked logs dir entry removed: {path}')
 
 if __name__ == '__main__':
-    unittest.main()
+    import concurrent.futures
+    import sys
+
+    if len(sys.argv) > 1:
+        unittest.main()
+    else:
+        names = unittest.defaultTestLoader.getTestCaseNames(OfflineTests)
+        workers = max(1, min(4, os.cpu_count() or 1))
+
+        def run_one(name):
+            result = unittest.TestResult()
+            OfflineTests(name).run(result)
+            return name, result
+
+        failures = []
+        errors = []
+        skipped = 0
+        ran = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for _, res in pool.map(run_one, names):
+                ran += res.testsRun
+                skipped += len(res.skipped)
+                failures.extend(res.failures)
+                errors.extend(res.errors)
+        for test, trace in failures:
+            sys.stderr.write(f'FAIL: {test}\n{trace}\n')
+        for test, trace in errors:
+            sys.stderr.write(f'ERROR: {test}\n{trace}\n')
+        if failures or errors:
+            sys.stderr.write(
+                f'FAILED (tests={ran}, failures={len(failures)}, errors={len(errors)}, skipped={skipped})\n'
+            )
+            raise SystemExit(1)
+        sys.stderr.write(f'Ran {ran} tests in parallel ({workers} workers) OK (skipped={skipped})\n')

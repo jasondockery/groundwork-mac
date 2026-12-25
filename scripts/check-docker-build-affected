@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Classify whether a change can affect the Groundwork Docker image, and run a static Dockerfile check."""
+
+from __future__ import annotations
+
+import argparse
+import pathlib
+import re
+import subprocess
+import sys
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+EXACT_IMAGE_INPUTS = frozenset(
+    {
+        "Dockerfile",
+        ".dockerignore",
+        ".chezmoiroot",
+        ".chezmoiversion",
+        "core",
+        "scripts/smoke-docker-image",
+        "scripts/test-developer-tool-visibility",
+        "scripts/.developer-tool-surface-test.zsh",
+        "scripts/verify-docker-image",
+        "scripts/check-docker-build-affected",
+        ".github/workflows/ci.yml",
+    }
+)
+
+PREFIX_IMAGE_INPUTS = (
+    "docker/",
+    "home/",
+)
+
+SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+def normalize_path(raw: str) -> str:
+    path = raw.strip().replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    return path
+
+
+def is_image_input(raw_path: str) -> bool:
+    path = normalize_path(raw_path)
+    if not path:
+        return False
+    if path in EXACT_IMAGE_INPUTS:
+        return True
+    return any(path.startswith(prefix) for prefix in PREFIX_IMAGE_INPUTS)
+
+
+def classify_paths(paths: list[str]) -> tuple[bool, list[str]]:
+    matched = [normalize_path(p) for p in paths if is_image_input(p)]
+    return (bool(matched), matched)
+
+
+def classify_git_event(
+    *,
+    repo: pathlib.Path,
+    event: str,
+    base_sha: str,
+    head_sha: str,
+) -> tuple[bool, str, list[str]]:
+    if event != "pull_request":
+        return True, f"event {event or 'unknown'} always builds the image", []
+    if not base_sha or not head_sha:
+        return True, "missing pull_request base or head SHA (fail closed)", []
+    if not SHA_RE.fullmatch(base_sha) or not SHA_RE.fullmatch(head_sha):
+        return True, "malformed pull_request base or head SHA (fail closed)", []
+    result = subprocess.run(
+        ["git", "-C", str(repo), "diff", "--name-only", f"{base_sha}...{head_sha}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return True, f"git diff exited {result.returncode} (fail closed)", []
+    changed = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    should_build, matched = classify_paths(changed)
+    if should_build:
+        preview = ", ".join(matched[:5])
+        if len(matched) > 5:
+            preview += f" (+{len(matched) - 5} more)"
+        return True, f"image inputs changed: {preview}", matched
+    return False, f"no image inputs changed across {len(changed)} changed file(s)", []
+
+
+def extract_copy_sources(dockerfile_text: str) -> list[str]:
+    """Return local build-context source paths referenced by COPY instructions."""
+    sources: list[str] = []
+    logical_lines: list[str] = []
+    current = ""
+    for raw_line in dockerfile_text.splitlines():
+        stripped = raw_line.strip()
+        if not current and (not stripped or stripped.startswith("#")):
+            continue
+        if raw_line.rstrip().endswith("\\"):
+            current += raw_line.rstrip()[:-1] + " "
+        else:
+            current += raw_line
+            logical_lines.append(current.strip())
+            current = ""
+    if current.strip():
+        logical_lines.append(current.strip())
+
+    for line in logical_lines:
+        if not re.match(r"^COPY\s+", line, flags=re.IGNORECASE):
+            continue
+        tokens = line.split()[1:]
+        filtered: list[str] = []
+        skip_from = False
+        for token in tokens:
+            if token.startswith("--"):
+                if token.startswith("--from="):
+                    skip_from = True
+                continue
+            filtered.append(token)
+        if skip_from or len(filtered) < 2:
+            continue
+        # Last token is the destination; all preceding tokens are local sources.
+        sources.extend(filtered[:-1])
+    return sources
+
+
+def run_static_check(repo: pathlib.Path) -> list[str]:
+    errors: list[str] = []
+    dockerfile = repo / "Dockerfile"
+    if not dockerfile.is_file():
+        return ["Dockerfile is missing"]
+    text = dockerfile.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    if not lines or not re.match(r"^#\s*syntax=\S+@sha256:[0-9a-f]{64}$", lines[0]):
+        errors.append("Dockerfile must pin a # syntax=...@sha256:... directive on line 1")
+    from_lines = [line.strip() for line in lines if re.match(r"^\s*FROM\s+", line, flags=re.IGNORECASE)]
+    if not from_lines:
+        errors.append("Dockerfile contains no FROM instruction")
+    for from_line in from_lines:
+        if not re.search(r"@sha256:[0-9a-f]{64}(\s+AS\s+\S+)?$", from_line, flags=re.IGNORECASE):
+            errors.append(f"Dockerfile FROM instruction is not digest-pinned: {from_line}")
+
+    copy_sources = extract_copy_sources(text)
+    if not copy_sources:
+        errors.append("Dockerfile contains no local COPY instructions")
+    for source in copy_sources:
+        norm = normalize_path(source)
+        target = repo / norm
+        if not target.exists():
+            errors.append(f"Dockerfile COPY source does not exist: {norm}")
+        # Verify the classifier covers every local COPY input (treat directory
+        # sources by checking a synthetic child path inside that directory).
+        probe = f"{norm.rstrip('/')}/probe" if target.is_dir() else norm
+        if not is_image_input(probe):
+            errors.append(
+                f"Dockerfile COPY source {norm!r} is not covered by check-docker-build-affected"
+            )
+
+    installer = repo / "docker/install-headless-tools.sh"
+    if not installer.is_file():
+        errors.append("docker/install-headless-tools.sh is missing")
+    else:
+        syntax = subprocess.run(["bash", "-n", str(installer)], capture_output=True, text=True, check=False)
+        if syntax.returncode != 0:
+            errors.append(f"docker/install-headless-tools.sh failed bash -n: {syntax.stderr.strip()}")
+    return errors
+
+
+def write_github_output(path: pathlib.Path, values: dict[str, str]) -> None:
+    with path.open("a", encoding="utf-8") as handle:
+        for key, value in values.items():
+            clean = value.replace("\r", " ").replace("\n", " ")
+            handle.write(f"{key}={clean}\n")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--repo", default=str(REPO_ROOT))
+    parser.add_argument("--event", default="")
+    parser.add_argument("--base-sha", default="")
+    parser.add_argument("--head-sha", default="")
+    parser.add_argument("--changed-file", action="append", default=None)
+    parser.add_argument("--github-output", default="")
+    parser.add_argument("--static-check", action="store_true")
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    repo = pathlib.Path(args.repo).resolve()
+
+    if args.static_check:
+        errors = run_static_check(repo)
+        if errors:
+            for error in errors:
+                print(f"check-docker-build-affected: {error}", file=sys.stderr)
+            return 1
+        print("ok: Dockerfile static check passed and all COPY inputs are covered")
+        return 0
+
+    if args.changed_file is not None:
+        should_build, matched = classify_paths(args.changed_file)
+        if should_build:
+            reason = f"image inputs changed: {', '.join(matched[:5])}"
+        else:
+            reason = f"no image inputs changed across {len(args.changed_file)} changed file(s)"
+    else:
+        should_build, reason, _ = classify_git_event(
+            repo=repo,
+            event=args.event,
+            base_sha=args.base_sha,
+            head_sha=args.head_sha,
+        )
+
+    value = "true" if should_build else "false"
+    if args.github_output:
+        write_github_output(
+            pathlib.Path(args.github_output),
+            {"should_build": value, "reason": reason},
+        )
+    print(f"should_build={value}")
+    print(f"reason={reason}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
