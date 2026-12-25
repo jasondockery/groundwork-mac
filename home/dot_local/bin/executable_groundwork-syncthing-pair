@@ -65,6 +65,10 @@ class SyncthingError(RuntimeError):
     """Expected operational failure with an actionable message."""
 
 
+class SyncthingUnavailableError(SyncthingError):
+    """Syncthing binary, config, or local service is not installed or running yet."""
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message: str) -> None:
         self.print_usage(sys.stderr)
@@ -177,7 +181,7 @@ def format_version(ver: tuple[int, int, int]) -> str:
 def check_binary_version() -> tuple[str, tuple[int, int, int]]:
     syncthing_bin = shutil.which("syncthing")
     if not syncthing_bin:
-        raise SyncthingError("syncthing is not on PATH. Install it with: brew install syncthing")
+        raise SyncthingUnavailableError("syncthing is not on PATH. Install it with: brew install syncthing")
     try:
         proc = run_command([syncthing_bin, "--version"], timeout=10)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -217,7 +221,7 @@ def check_file_mode_0600(path: Path) -> None:
     try:
         st = os.lstat(path)
     except FileNotFoundError as exc:
-        raise SyncthingError(f"Required Syncthing file is missing: {path}") from exc
+        raise SyncthingUnavailableError(f"Required Syncthing file is missing: {path}") from exc
     except OSError as exc:
         raise SyncthingError(f"Could not stat {path}: {exc}") from exc
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
@@ -285,7 +289,7 @@ class SyncthingClient:
             raw = resp.read()
             status = resp.status
         except OSError as exc:
-            raise SyncthingError(
+            raise SyncthingUnavailableError(
                 f"Syncthing service is not reachable on {EXPECTED_GUI_ADDRESS} ({exc}). "
                 f"Start it with: {service_start_hint()}"
             ) from exc
@@ -456,14 +460,18 @@ def inspect_stignore(vault_path: str) -> tuple[bool, list[str]]:
     except (OSError, UnicodeDecodeError):
         return False, list(OBSIDIAN_STIGNORE_LINES)
 
-    seen_before_bang: set[str] = set()
+    seen_in_leading_block: set[str] = set()
     for raw in lines:
         stripped = raw.strip()
-        if stripped.startswith("!"):
-            break
+        if not stripped or stripped.startswith("//"):
+            continue
         if stripped in OBSIDIAN_STIGNORE_LINES:
-            seen_before_bang.add(stripped)
-    missing = [line for line in OBSIDIAN_STIGNORE_LINES if line not in seen_before_bang]
+            seen_in_leading_block.add(stripped)
+            continue
+        # Any other pattern, modifier-prefixed negation ((?i)!, (?d)!), or
+        # #include ends the leading block so first-matching-pattern wins.
+        break
+    missing = [line for line in OBSIDIAN_STIGNORE_LINES if line not in seen_in_leading_block]
     return len(missing) == 0, missing
 
 
@@ -786,9 +794,17 @@ def cmd_add(args: argparse.Namespace) -> int:
             new_obs["path"] = resolved_vault
             new_obs["type"] = "receiveonly"
             new_obs["versioning"] = dict(TRASHCAN_VERSIONING)
-            devices = list(new_obs.get("devices", [])) if isinstance(new_obs.get("devices"), list) else []
-            if not any(isinstance(d, dict) and d.get("deviceID") == device_id for d in devices):
-                devices.append(make_folder_device_entry(client, device_id))
+            # Share groundwork-obsidian only with this machine and the paired
+            # device; never inherit unpaired devices from defaults/folder.
+            default_devices = new_obs.get("devices") if isinstance(new_obs.get("devices"), list) else []
+            devices = [
+                d
+                for d in default_devices
+                if isinstance(d, dict) and str(d.get("deviceID", "")).upper() == my_id
+            ]
+            if not devices:
+                devices = [{"deviceID": my_id}]
+            devices.append(make_folder_device_entry(client, device_id))
             new_obs["devices"] = devices
             client.post_json("/rest/config/folders", new_obs)
             print(f"Added {FOLDER_OBSIDIAN} (receiveonly) at {resolved_vault}.")
@@ -839,7 +855,7 @@ def cmd_apply_obsidian() -> int:
 
     try:
         client, _status = connect_verified_client()
-    except SyncthingError as exc:
+    except SyncthingUnavailableError as exc:
         print(f"Syncthing: skipping groundwork-obsidian apply ({exc}).")
         return 0
 
@@ -885,6 +901,15 @@ def cmd_apply_obsidian() -> int:
     else:
         print(f"Syncthing: {FOLDER_OBSIDIAN} is already converged at {resolved_vault}.")
     return 0
+
+
+def require_int_field(obj: dict[str, object], field: str, context: str) -> int:
+    if field not in obj:
+        raise SyncthingError(f"Missing {field!r} in {context}.")
+    val = obj[field]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise SyncthingError(f"Expected integer {field!r} in {context}, got {val!r}.")
+    return val
 
 
 def is_live_global_copy(global_obj: object) -> bool:
@@ -938,9 +963,9 @@ def cmd_obsidian_promote() -> int:
     if not isinstance(db_status, dict):
         raise SyncthingError(f"Unexpected /rest/db/status response for {FOLDER_OBSIDIAN}.")
     state = str(db_status.get("state", ""))
-    need_total = int(db_status.get("needTotalItems", 0) or 0)
-    pull_errors = int(db_status.get("pullErrors", 0) or 0)
-    global_files = int(db_status.get("globalFiles", 0) or 0)
+    need_total = require_int_field(db_status, "needTotalItems", f"/rest/db/status for {FOLDER_OBSIDIAN}")
+    pull_errors = require_int_field(db_status, "pullErrors", f"/rest/db/status for {FOLDER_OBSIDIAN}")
+    global_files = require_int_field(db_status, "globalFiles", f"/rest/db/status for {FOLDER_OBSIDIAN}")
     if state != "idle" or need_total != 0 or pull_errors != 0:
         raise SyncthingError(
             f"{FOLDER_OBSIDIAN} is not ready to promote (state={state!r}, "
@@ -1115,7 +1140,23 @@ def cmd_status() -> int:
         client = SyncthingClient(api_key)
         status_obj = client.get_json("/rest/system/status")
         my_id = str(status_obj.get("myID", "")) if isinstance(status_obj, dict) else ""
-        print(f"ok    service reachable on {EXPECTED_GUI_ADDRESS} (config: {cfg_dir})")
+        version_obj = client.get_json("/rest/system/version")
+        api_ver = parse_version(str(version_obj.get("version", ""))) if isinstance(version_obj, dict) else None
+        if api_ver is None:
+            print("warn  running Syncthing daemon did not report a readable version")
+        elif api_ver < MIN_SYNCTHING_VERSION:
+            print(
+                f"FAIL  running Syncthing daemon {format_version(api_ver)} is older than "
+                f"{format_version(MIN_SYNCTHING_VERSION)}"
+            )
+        else:
+            print(f"ok    running Syncthing daemon {format_version(api_ver)}")
+        gui_obj = client.get_json("/rest/config/gui")
+        gui_addr = str(gui_obj.get("address", "")).strip() if isinstance(gui_obj, dict) else ""
+        if gui_addr != EXPECTED_GUI_ADDRESS:
+            print(f"FAIL  running Syncthing GUI address is {gui_addr!r}; required {EXPECTED_GUI_ADDRESS!r}")
+        else:
+            print(f"ok    service reachable on {EXPECTED_GUI_ADDRESS} (config: {cfg_dir})")
         folders_raw = client.get_json("/rest/config/folders")
         if isinstance(folders_raw, list):
             all_folders = [f for f in folders_raw if isinstance(f, dict)]
@@ -1152,13 +1193,17 @@ def cmd_status() -> int:
 
     obs_path = str(obs.get("path", ""))
     obs_type = str(obs.get("type", "unknown"))
-    obs_ver = "trashcan (cleanoutDays=0)" if is_trashcan_zero(obs.get("versioning")) else str(obs.get("versioning"))
+    versioning_ok = is_trashcan_zero(obs.get("versioning"))
+    obs_ver = "trashcan (cleanoutDays=0)" if versioning_ok else str(obs.get("versioning"))
     peer_count = sum(
         1
         for d in (obs.get("devices") or [])
         if isinstance(d, dict) and str(d.get("deviceID", "")).upper() != my_id.upper()
     )
-    print(f"ok    folder {FOLDER_OBSIDIAN}: path={obs_path}, type={obs_type}, versioning={obs_ver}, peers={peer_count}")
+    level = "ok   " if versioning_ok else "warn "
+    print(f"{level} folder {FOLDER_OBSIDIAN}: path={obs_path}, type={obs_type}, versioning={obs_ver}, peers={peer_count}")
+    if not versioning_ok:
+        print(f"warn  folder {FOLDER_OBSIDIAN} versioning is not trashcan (cleanoutDays=0)")
     if saved_vault not in (None, "none") and os.path.isabs(saved_vault):
         if normalize_for_compare(obs_path) != normalize_for_compare(saved_vault):
             print(

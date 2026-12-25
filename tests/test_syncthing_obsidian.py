@@ -64,6 +64,7 @@ class FakeSyncthingState:
         self.db_completion: dict[str, dict[str, object]] = {}
         self.local_changed: dict[str, list[dict[str, object]]] = {}
         self.db_files: dict[tuple[str, str], dict[str, object]] = {}
+        self.default_folder_devices: list[dict[str, object]] = [{"deviceID": MY_DEVICE_ID}]
         self.requests: list[tuple[str, str, object]] = []
         self.stignore_on_obsidian_post: str | None = None
 
@@ -133,7 +134,7 @@ class FakeSyncthingServer:
                             "path": "",
                             "type": "sendreceive",
                             "paused": False,
-                            "devices": [{"deviceID": state.my_id}],
+                            "devices": list(state.default_folder_devices),
                             "versioning": {"type": "", "params": {}},
                         },
                     )
@@ -438,7 +439,7 @@ class SyncthingObsidianTests(unittest.TestCase):
         vault = self.make_vault("Notes/Primary")
         # Pre-existing user .stignore with a negation rule must stay below the 3 anchored lines.
         (vault / ".stignore").write_text("!important.md\n*.tmp\n", encoding="utf-8")
-        # Unpaired device in Syncthing config must NOT be added to groundwork-obsidian.
+        # Unpaired device in Syncthing config AND in defaults/folder must NOT be added to groundwork-obsidian.
         self.state.devices[OTHER_DEVICE_ID] = {
             "deviceID": OTHER_DEVICE_ID,
             "name": "unpaired-box",
@@ -447,6 +448,7 @@ class SyncthingObsidianTests(unittest.TestCase):
             "autoAcceptFolders": False,
             "introducer": False,
         }
+        self.state.default_folder_devices = [{"deviceID": MY_DEVICE_ID}, {"deviceID": OTHER_DEVICE_ID}]
 
         self.assertEqual(self.invoke(["obsidian-vault", str(vault)])[0], 0)
         code, out, err = self.invoke(
@@ -620,17 +622,108 @@ class SyncthingObsidianTests(unittest.TestCase):
         mutations = [r for r in self.state.requests if r[0] in ("POST", "PUT", "PATCH")]
         self.assertEqual(mutations, [])
 
-        # Doctor --syncthing invokes status read-only in a real subprocess.
+        # Doctor --syncthing invokes status read-only in a real subprocess,
+        # isolated from host port 8384 via a test-only sitecustomize redirect.
+        site_dir = self.root / "py-site"
+        site_dir.mkdir(exist_ok=True)
+        (site_dir / "sitecustomize.py").write_text(
+            "import http.client\n"
+            "_orig_init = http.client.HTTPConnection.__init__\n"
+            "def _patched_init(self, host, port=None, *args, **kwargs):\n"
+            "    if host == '127.0.0.1' and port == 8384:\n"
+            f"        port = {self.server.port}\n"
+            "    return _orig_init(self, host, port, *args, **kwargs)\n"
+            "http.client.HTTPConnection.__init__ = _patched_init\n",
+            encoding="utf-8",
+        )
+        doc_env = dict(os.environ)
+        doc_env["PYTHONPATH"] = f"{site_dir}{os.pathsep}{doc_env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
+        self.state.requests.clear()
         doc = subprocess.run(
             ["/bin/bash", str(DOCTOR), "--syncthing"],
             text=True,
             capture_output=True,
-            env=dict(os.environ),
+            env=doc_env,
             check=False,
         )
         self.assertEqual(doc.returncode, 0, doc.stderr)
         self.assertIn("== Syncthing ==", doc.stdout)
         self.assertIn("saved Obsidian vault:", doc.stdout)
+        self.assertIn("folder groundwork-obsidian:", doc.stdout)
+        self.assertIn("type=receiveonly", doc.stdout)
+        self.assertIn("trashcan (cleanoutDays=0)", doc.stdout)
+        self.assertEqual([r for r in self.state.requests if r[0] in ("POST", "PUT", "PATCH")], [])
+
+    def test_stignore_rejects_modifier_negations_and_include_before_required_lines(self) -> None:
+        for prefix in ("(?i)!/.obsidian/workspace.json", "(?d)!/.obsidian/**", "#include extra-ignores"):
+            with self.subTest(prefix=prefix):
+                vault = self.make_vault(f"Notes/IgnoreCase-{abs(hash(prefix))}")
+                (vault / ".stignore").write_text(
+                    prefix + "\n" + "\n".join(sp.OBSIDIAN_STIGNORE_LINES) + "\n",
+                    encoding="utf-8",
+                )
+                ok, missing = sp.inspect_stignore(str(vault))
+                self.assertFalse(ok)
+                self.assertEqual(missing, list(sp.OBSIDIAN_STIGNORE_LINES))
+                changed = sp.ensure_stignore(str(vault))
+                self.assertTrue(changed)
+                lines = (vault / ".stignore").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(lines[:3], list(sp.OBSIDIAN_STIGNORE_LINES))
+                self.assertEqual(lines[3], prefix)
+
+    def test_apply_obsidian_fails_closed_on_version_floor_and_gui_override(self) -> None:
+        vault = self.make_vault("Notes/VersionGate")
+        self.assertEqual(self.invoke(["obsidian-vault", str(vault)])[0], 0)
+
+        self.install_fake_syncthing("v2.1.1")
+        code, _out, err = self.invoke(["apply-obsidian"])
+        self.assertEqual(code, 1)
+        self.assertIn("2.1.2", err)
+
+        self.install_fake_syncthing("v2.1.7")
+        self.state.version = "v2.1.1"
+        code, _out, err = self.invoke(["apply-obsidian"])
+        self.assertEqual(code, 1)
+        self.assertIn("2.1.2", err)
+
+        self.state.version = "v2.1.7"
+        with patch.dict(os.environ, {"STGUIADDRESS": "0.0.0.0:8384"}):
+            code, _out, err = self.invoke(["apply-obsidian"])
+        self.assertEqual(code, 1)
+        self.assertIn("STGUIADDRESS", err)
+
+    def test_obsidian_promote_fails_closed_when_status_counters_missing(self) -> None:
+        vault = self.make_vault("Notes/MissingCounters")
+        self.assertEqual(self.invoke(["obsidian-vault", str(vault)])[0], 0)
+        self.assertEqual(
+            self.invoke(["add", "--device-id", PEER_DEVICE_ID, "--name", "mini", "--magicdns", "mini.tail.ts.net"])[0],
+            0,
+        )
+        self.state.connections[PEER_DEVICE_ID] = {"connected": True}
+        self.state.db_completion[sp.FOLDER_OBSIDIAN] = {"completion": 100}
+        self.state.db_status[sp.FOLDER_OBSIDIAN] = {"state": "idle"}
+
+        code, _out, err = self.invoke(["obsidian-promote"])
+        self.assertEqual(code, 1)
+        self.assertIn("needTotalItems", err)
+        self.assertEqual(self.state.folders[sp.FOLDER_OBSIDIAN]["type"], "receiveonly")
+
+    def test_status_reports_daemon_version_gui_address_and_drifted_versioning(self) -> None:
+        vault = self.make_vault("Notes/StatusDrift")
+        self.assertEqual(self.invoke(["obsidian-vault", str(vault)])[0], 0)
+        self.assertEqual(
+            self.invoke(["add", "--device-id", PEER_DEVICE_ID, "--name", "mini", "--magicdns", "mini.tail.ts.net"])[0],
+            0,
+        )
+        self.state.version = "v2.1.1"
+        self.state.gui_address = "0.0.0.0:8384"
+        self.state.folders[sp.FOLDER_OBSIDIAN]["versioning"] = {"type": "", "params": {}}
+
+        code, out, err = self.invoke(["status"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("FAIL  running Syncthing daemon 2.1.1", out)
+        self.assertIn("FAIL  running Syncthing GUI address", out)
+        self.assertIn("warn  folder groundwork-obsidian versioning is not trashcan", out)
 
 
 class SyncthingRenderTests(unittest.TestCase):
