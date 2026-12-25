@@ -129,6 +129,31 @@ class DockerBuildAffectedTests(unittest.TestCase):
             self.assertTrue(should_build, reason)
             self.assertEqual(matched, ["home/file.txt"])
 
+            # F2 regression: renaming a file OUT of home/ into a non-image path
+            # must still trigger docker-build (--no-renames preserves the deleted
+            # pre-image path).
+            (root / "docs").mkdir()
+            subprocess.run(["git", "-C", str(root), "mv", "home/file.txt", "docs/file.txt"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "move out of home"], check=True)
+            rename_sha = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+            should_build, reason, matched = self.mod.classify_git_event(
+                repo=root, event="pull_request", base_sha=home_sha, head_sha=rename_sha
+            )
+            self.assertTrue(should_build, reason)
+            self.assertIn("home/file.txt", matched)
+
+            # F2 regression: non-ASCII path under home/ must not be quoted away
+            # by Git's default core.quotePath=true.
+            (root / "home/café.txt").write_text("unicode\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "home/café.txt"], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-qm", "non-ascii home file"], check=True)
+            unicode_sha = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+            should_build, reason, matched = self.mod.classify_git_event(
+                repo=root, event="pull_request", base_sha=rename_sha, head_sha=unicode_sha
+            )
+            self.assertTrue(should_build, reason)
+            self.assertEqual(matched, ["home/café.txt"])
+
     def test_static_check_passes_on_repo_and_catches_uncovered_copy_source(self) -> None:
         self.assertEqual(self.mod.run_static_check(REPO), [])
         with tempfile.TemporaryDirectory() as tmp:
