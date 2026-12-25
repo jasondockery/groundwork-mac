@@ -555,6 +555,8 @@ brew_inventory_current_count=0
 brew_attempted_count=0
 brew_verified_updated_count=0
 homebrew_mutation_failed=0
+homebrew_upgrade_log_written=0
+upgrade_log_recorded="not-created"
 homebrew_status=0
 if command -v brew >/dev/null 2>&1; then
   brew_output_lib="$HOME/.local/share/groundwork/lib/brew-output.sh"
@@ -817,20 +819,31 @@ EOF
             "$cask_token"
           ;;
         review)
-          printf 'Groundwork review: %s %s -> %s was not upgraded automatically (%s).\n' \
-            "$cask_token" "$cask_installed" "$cask_available" "$cask_reason"
           case "$cask_reason" in
+            broken-caskroom)
+              brew_cask_review_count=$((brew_cask_review_count + 1))
+              printf 'Groundwork review: %s has a broken Caskroom entry (installed is null; %s available in Homebrew) and was skipped.\n' \
+                "$cask_token" "$cask_available"
+              printf '  Repair it with: brew reinstall --cask %s\n' "$cask_token"
+              printf '  Or remove the broken entry with: brew uninstall --cask --force %s\n' "$cask_token"
+              ;;
             pinned)
+              printf 'Groundwork review: %s %s -> %s was not upgraded automatically (%s).\n' \
+                "$cask_token" "$cask_installed" "$cask_available" "$cask_reason"
               brew_cask_review_count=$((brew_cask_review_count + 1))
               brew_cask_pinned_count=$((brew_cask_pinned_count + 1))
               printf '  Optional owner action: brew unpin --cask %s\n' "$cask_token"
               ;;
             no-checksum-unresolved | latest-no-checksum | unverified-vendor-updater)
+              printf 'Groundwork review: %s %s -> %s was not upgraded automatically (%s).\n' \
+                "$cask_token" "$cask_installed" "$cask_available" "$cask_reason"
               brew_cask_review_count=$((brew_cask_review_count + 1))
               homebrew_unverified_count=$((homebrew_unverified_count + 1))
               printf '  No automatic mutation is safe until checksum or updater ownership is verified.\n'
               ;;
             *)
+              printf 'Groundwork review: %s %s -> %s was not upgraded automatically (%s).\n' \
+                "$cask_token" "$cask_installed" "$cask_available" "$cask_reason"
               brew_cask_review_count=$((brew_cask_review_count + 1))
               printf '  Quit it if running, then run: brew upgrade --cask --require-sha %s\n' "$cask_token"
               ;;
@@ -1040,7 +1053,7 @@ EOF
   upgrade_log="$(mktemp "$brew_log_dir/homebrew-upgrade.XXXXXX")"
   chmod 600 "$upgrade_log"
   runner_temp="$upgrade_log"
-  runner_temp_final="$upgrade_log_final"
+  runner_temp_final=""
   upgrade_receipt="$runner_receipt_dir/homebrew-upgrade.tsv"
   : >"$upgrade_log"
   : >"$upgrade_receipt"
@@ -1200,11 +1213,27 @@ EOF
       upgrade_status=$?
     fi
   fi
-  mv -f -- "$upgrade_log" "$upgrade_log_final"
-  runner_temp=""
-  runner_temp_final=""
-  gw_brew_report_classification \
-    "Homebrew upgrade" "$upgrade_receipt" "$upgrade_log_final" "$upgrade_status"
+  if [[ "$homebrew_upgrade_started" -eq 1 ]]; then
+    mv -f -- "$upgrade_log" "$upgrade_log_final"
+    homebrew_upgrade_log_written=1
+    upgrade_log_recorded="$upgrade_log_final"
+    runner_temp=""
+    runner_temp_final=""
+    gw_brew_report_classification \
+      "Homebrew upgrade" "$upgrade_receipt" "$upgrade_log_final" "$upgrade_status"
+  else
+    rm -f -- "$upgrade_log"
+    runner_temp=""
+    runner_temp_final=""
+    printf '\nHomebrew upgrade\n'
+    if [[ "$upgrade_status" -ne 0 ]]; then
+      printf '  Result: not run (failed before upgrade; exit %s)\n' "$upgrade_status"
+      echo '  Details: brew upgrade did not run because Homebrew inventory or classification failed above; no upgrade log was written.'
+    else
+      echo '  Result: not run (no eligible outdated packages)'
+      echo '  Details: no brew upgrade command ran; no upgrade log was written.'
+    fi
+  fi
   if [[ "$upgrade_status" -ne 0 && "$homebrew_upgrade_started" -eq 1 ]]; then
     homebrew_mutation_failed=1
     failed_cask="$(awk -F '\t' '$1 == "failed-cask" { print $2; exit }' "$upgrade_receipt")"
@@ -2674,7 +2703,7 @@ fi
 # see a nonzero status. Per-stage pending records keep the shell reminder active.
 append_maintenance_receipt homebrew-summary "$homebrew_status" \
   "$brew_attempted_count" "$brew_verified_updated_count" \
-  "${upgrade_log_final:-not-created}" || exit 1
+  "$upgrade_log_recorded" || exit 1
 append_maintenance_receipt mas-summary "$mas_status" "$mas_attempted_count" \
   "$mas_verified_updated_count" "$mas_remaining_count" "$mas_timed_out_count" \
   "$mas_failed_count" "$mas_action_required_count" \
@@ -2917,7 +2946,11 @@ fi
 printf '\nResult\n  SUCCESS%s\n' "$result_suffix"
 echo "  The shell reminder will stay quiet until the next stale window."
 if [[ "$brew_lane_status" != "skipped" ]]; then
-  echo "  Homebrew details: ~/.local/state/groundwork/logs/homebrew-upgrade-latest.log"
+  if [[ "$homebrew_upgrade_log_written" -eq 1 ]]; then
+    echo "  Homebrew details: ~/.local/state/groundwork/logs/homebrew-upgrade-latest.log"
+  else
+    echo "  Homebrew details: brew upgrade did not run (no eligible outdated packages)"
+  fi
 fi
 echo "  Maintenance receipt: ~/.local/state/groundwork/receipts/update-all-maintenance-latest.tsv"
 

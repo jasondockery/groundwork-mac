@@ -329,6 +329,7 @@ gw_brew_report_formula_dependents() {
 gw_brew_classify_cask_metadata() {
   local metadata_file="$1" expected_tokens_file="$2" vendor_policy_file="$3"
   local classification_file="$4"
+  local validation_errors="" validation_status=0 validation_line=""
 
   if [[ ! -r "$metadata_file" || ! -r "$expected_tokens_file" ||
     ! -r "$vendor_policy_file" ]]; then
@@ -351,32 +352,67 @@ gw_brew_classify_cask_metadata() {
     return 1
   fi
 
-  if ! jq -e '
-      (.casks | type) == "array" and
-      all(.casks[];
-        (.token | type) == "string" and
-        (.token | test("^[A-Za-z0-9@+._-]+$")) and
-        ((has("old_tokens") | not) or .old_tokens == null or
-          ((.old_tokens | type) == "array" and
-            all(.old_tokens[];
-              (type) == "string" and
-              test("^[A-Za-z0-9@+._-]+$")))) and
-        (.installed | type) == "string" and
-        (.version | type) == "string" and
-        (.sha256 | type) == "string" and
-        has("auto_updates") and
-        ((.auto_updates | type) == "boolean" or .auto_updates == null) and
-        (.pinned | type) == "boolean" and
-        (.outdated | type) == "boolean" and
-        (.deprecated | type) == "boolean" and
-        (.disabled | type) == "boolean" and
-        (.artifacts | type) == "array" and
-        ([.artifacts[]? | select(has("app")) | .app[]?] |
-          all(.[];
-            (type) == "string" and
-            test("^[^/|\\x00-\\x1F\\x7F]+[.]app$"))))
-    ' "$metadata_file" >/dev/null; then
+  validation_errors="$(jq -r '
+      def valid_token: (type == "string") and test("^[A-Za-z0-9@+._-]+$");
+      def field_err($name; $expected):
+        if (has($name) | not) then "\($name) is missing"
+        elif (.[$name] | type) != $expected then "\($name) is \(.[$name] | type)"
+        else empty end;
+      if (type != "object") then
+        "metadata: expected object (got \(type))"
+      elif (.casks | type) != "array" then
+        "casks: expected array (got \(.casks | type))"
+      else
+        .casks | to_entries[] |
+        .key as $idx | .value as $c |
+        if ($c | type) != "object" then
+          "casks[\($idx)]: expected object (got \($c | type))"
+        else
+          ($c |
+            (if (.token | valid_token) then .token else "casks[\($idx)]" end) as $label |
+            [
+              (if (has("token") | not) then "token is missing"
+               elif (.token | type) != "string" then "token is \(.token | type)"
+               elif (.token | valid_token | not) then "token has invalid format"
+               else empty end),
+              (if has("old_tokens") and .old_tokens != null then
+                 if (.old_tokens | type) != "array" then "old_tokens is \(.old_tokens | type)"
+                 elif (all(.old_tokens[]; valid_token) | not) then "old_tokens has invalid entry"
+                 else empty end
+               else empty end),
+              (if (has("installed") | not) then "installed is missing"
+               elif ((.installed | type) != "string" and .installed != null) then "installed is \(.installed | type)"
+               else empty end),
+              field_err("version"; "string"),
+              field_err("sha256"; "string"),
+              (if (has("auto_updates") | not) then "auto_updates is missing"
+               elif ((.auto_updates | type) != "boolean" and .auto_updates != null) then "auto_updates is \(.auto_updates | type)"
+               else empty end),
+              field_err("pinned"; "boolean"),
+              field_err("outdated"; "boolean"),
+              field_err("deprecated"; "boolean"),
+              field_err("disabled"; "boolean"),
+              (if (has("artifacts") | not) then "artifacts is missing"
+               elif (.artifacts | type) != "array" then "artifacts is \(.artifacts | type)"
+               elif ([.artifacts[]? | select(type == "object" and has("app")) | .app[]?] |
+                     all(.[]; (type == "string") and test("^[^/|\\x00-\\x1F\\x7F]+[.]app$")) | not) then
+                 "artifacts.app has invalid bundle name"
+               else empty end)
+            ] |
+            if length > 0 then "\($label): \(join(", "))" else empty end)
+        end
+      end
+    ' "$metadata_file" 2>/dev/null)" || validation_status=$?
+  if [[ "$validation_status" -ne 0 || -n "$validation_errors" ]]; then
     echo "Groundwork: Homebrew returned incomplete or malformed cask metadata; no cask upgrade was attempted." >&2
+    if [[ -n "$validation_errors" ]]; then
+      while IFS= read -r validation_line; do
+        [[ -n "$validation_line" ]] || continue
+        printf '  %s\n' "$validation_line" >&2
+      done <<<"$validation_errors"
+    else
+      echo "  (Homebrew returned unreadable JSON)" >&2
+    fi
     return 1
   fi
 
@@ -412,7 +448,8 @@ gw_brew_classify_cask_metadata() {
        elif $c.auto_updates then "self-updating"
        elif $privileged_replacement then "privileged-replacement"
        else "ordinary" end) as $ownership |
-      (if $c.pinned then ["review", "pinned"]
+      (if $c.installed == null then ["review", "broken-caskroom"]
+       elif $c.pinned then ["review", "pinned"]
        elif $c.disabled then ["disabled", "disabled"]
        elif $c.deprecated then ["deprecated", "deprecated"]
        elif $c.installed == $c.version and ($c.outdated | not) then ["current", $ownership]
@@ -428,7 +465,7 @@ gw_brew_classify_cask_metadata() {
        elif $c.auto_updates then ["auto-check", "targeted-greedy-auto-updates"]
        elif $c.outdated then ["eligible", "ordinary"]
        else ["current", "ordinary"] end) as $decision |
-      [ $c.token, $decision[0], $decision[1], $c.installed, $c.version, $apps ] | @tsv
+      [ $c.token, $decision[0], $decision[1], ($c.installed // "null"), $c.version, $apps ] | @tsv
     ' "$metadata_file" >"$classification_file"; then
     rm -f -- "$classification_file"
     echo "Groundwork: Homebrew cask classification failed; no cask upgrade was attempted." >&2
