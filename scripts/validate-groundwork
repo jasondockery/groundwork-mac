@@ -2228,6 +2228,37 @@ EOF
   grep -qF 'ordinary-outdated: artifacts.app has invalid bundle name' \
     "$brew_output_fixture/cask-hostile-app.err" \
     || fail "bad app-bundle metadata error did not name the offending cask and field"
+  : >"$brew_output_fixture/empty-meta.json"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/empty-meta.json" \
+    "$brew_output_fixture/cask-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/empty-meta.tsv" \
+    >"$brew_output_fixture/empty-meta.out" \
+    2>"$brew_output_fixture/empty-meta.err"; then
+    fail "empty Homebrew cask metadata file was accepted"
+  fi
+  grep -qF 'Homebrew returned incomplete or malformed cask metadata' \
+    "$brew_output_fixture/empty-meta.err" \
+    || fail "empty cask metadata file was not reported as incomplete or malformed"
+  grep -qF 'metadata: expected single JSON object (got 0 documents)' \
+    "$brew_output_fixture/empty-meta.err" \
+    || fail "empty cask metadata error did not report 0 documents"
+  jq '.casks[0].artifacts = ["not-an-object"]' \
+    "$brew_output_fixture/cask-metadata.json" \
+    >"$brew_output_fixture/non-object-artifact-meta.json"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/non-object-artifact-meta.json" \
+    "$brew_output_fixture/cask-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/non-object-artifact.tsv" \
+    >"$brew_output_fixture/non-object-artifact.out" \
+    2>"$brew_output_fixture/non-object-artifact.err"; then
+    fail "non-object artifact entry was accepted"
+  fi
+  grep -qF 'ordinary-outdated: artifacts has non-object entry' \
+    "$brew_output_fixture/non-object-artifact.err" \
+    || fail "non-object artifact error did not name the offending cask and field"
 
   # A cask whose Caskroom entry lost its version directory reports
   # "installed": null. Classify it as a skipped review item so unrelated
