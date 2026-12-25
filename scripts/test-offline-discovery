@@ -448,10 +448,12 @@ if [[ -f "$path/.fixture-device" ]]; then cat "$path/.fixture-device"; exit 0; f
 for real in /usr/bin/stat /bin/stat; do [[ -x "$real" ]] && exec "$real" "$@"; done
 exit 1""")
         repos = self.worktrees(2)
+        (self.root / '.fixture-device').write_text('7\n')
         for repo in repos:
             (repo / '.fixture-device').write_text('7\n')
 
         def move():
+            (self.root / '.fixture-device').write_text('8\n')
             for repo in repos:
                 (repo / '.fixture-device').write_text('8\n')
         self.cache_cycle(move)
@@ -603,6 +605,109 @@ exit 1""")
         repos = self.worktrees(2)
         repos[1].chmod(0o555)
         self.addCleanup(repos[1].chmod, 0o755)
+        result = self.run_cleanup()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('2 store probes for 2 pinned records; 0 shared in this run', result.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can write a read-only directory')
+    def test_ancestor_writability_on_non_home_volume_splits_subtrees_and_invalidates_cache(self):
+        # Simulate a non-home volume (device 42) whose root is unwritable, with
+        # two writable subtrees under it. pnpm 11/12 falls back to the highest
+        # writable ancestor on the repository's device when it cannot hard-link
+        # into the pnpm home, so each subtree resolves its own .pnpm-store.
+        self.script(self.bin / 'stat', """path="${!#}"
+if [[ -f "$path/.fixture-device" ]]; then cat "$path/.fixture-device"; exit 0; fi
+for real in /usr/bin/stat /bin/stat; do [[ -x "$real" ]] && exec "$real" "$@"; done
+exit 1""")
+        proxy = (self.bin / 'pnpm').resolve()
+        self.script(proxy, """printf 'pnpm %s at %s\\n' "$*" "$PWD" >>"$REVIEW_CALLS"
+if [[ "${1:-}" == --store-dir ]]; then shift 2; fi
+case "$*" in
+'store path')
+  dir="$PWD"
+  repo_dev="$(cat "$dir/.fixture-device")"
+  chosen=""
+  while :; do
+    if [[ -f "$dir/.fixture-device" && "$(cat "$dir/.fixture-device")" == "$repo_dev" && -w "$dir" ]]; then
+      chosen="$dir"
+    fi
+    [[ "$dir" != / ]] || break
+    dir="$(dirname "$dir")"
+  done
+  printf '%s/.pnpm-store/v40\\n' "$chosen"
+  ;;
+--version) jq -r '.packageManager | sub("^pnpm@"; "")' package.json ;;
+'store prune'*) ;;
+*) exit 64 ;;
+esac""")
+        volume = self.root / 'non-home-volume'
+        sub_a = volume / 'subtree-a'
+        sub_b = volume / 'subtree-b'
+        repo_a1 = sub_a / 'wt1'
+        repo_a2 = sub_a / 'wt2'
+        repo_b = sub_b / 'wt1'
+        for directory in (volume, sub_a, sub_b, repo_a1, repo_a2, repo_b):
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / '.fixture-device').write_text('42\n')
+        for store_root in (volume / '.pnpm-store', sub_a / '.pnpm-store', sub_b / '.pnpm-store'):
+            (store_root / 'v40').mkdir(parents=True, exist_ok=True)
+        with (self.home / '.config/groundwork/repos.conf').open('a') as config:
+            config.write(f'trusted_pnpm_store_root = {volume / ".pnpm-store"}\n')
+            config.write(f'trusted_pnpm_store_root = {sub_a / ".pnpm-store"}\n')
+            config.write(f'trusted_pnpm_store_root = {sub_b / ".pnpm-store"}\n')
+        for repo in (repo_a1, repo_a2, repo_b):
+            (repo / 'package.json').write_text(json.dumps({'packageManager': 'pnpm@' + FIXTURE_PIN}))
+            (repo / 'pnpm-lock.yaml').write_text('lockfileVersion: 9\n')
+            with self.records.open('a') as records:
+                records.write(str(repo) + '\tfixture\n')
+        volume.chmod(0o555)
+        self.addCleanup(volume.chmod, 0o755)
+
+        first = self.run_cleanup('--yes')
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        # wt1 and wt2 inside subtree-a share one probe; subtree-b gets its own.
+        self.assertIn('2 store probes for 3 pinned records; 1 shared in this run', first.stdout)
+        self.assertIn(str(sub_a / '.pnpm-store/v40'), first.stdout)
+        self.assertIn(str(sub_b / '.pnpm-store/v40'), first.stdout)
+        self.assertNotIn(str(volume / '.pnpm-store/v40'), first.stdout)
+
+        # Second run hits the cache for both subtrees while volume stays read-only.
+        self.calls.unlink(missing_ok=True)
+        cached = self.run_cleanup('--yes')
+        self.assertEqual(cached.returncode, 0, cached.stdout + cached.stderr)
+        self.assertIn('0 store probes for 3 pinned records; 1 shared in this run, 2 from the result cache',
+                      cached.stdout)
+
+        # Making the volume root writable changes the ancestor fallback for all
+        # three records, invalidating the cache and unifying their store context.
+        volume.chmod(0o755)
+        self.calls.unlink(missing_ok=True)
+        after = self.run_cleanup('--yes')
+        self.assertEqual(after.returncode, 0, after.stdout + after.stderr)
+        self.assertIn('1 store probes for 3 pinned records; 2 shared in this run, 0 from the result cache',
+                      after.stdout)
+        report = self.run_cleanup()
+        self.assertIn(str(volume / '.pnpm-store/v40'), report.stdout)
+        self.assertIn('Selectors: 3', report.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can write a read-only directory')
+    def test_unwritable_intermediate_ancestor_splits_sibling_subtrees(self):
+        ro_mid = self.root / 'ro-mid'
+        sub_a = ro_mid / 'sub-a'
+        sub_b = ro_mid / 'sub-b'
+        repo_a = sub_a / 'repo'
+        repo_b = sub_b / 'repo'
+        store = self.stores / 'v40'
+        store.mkdir(exist_ok=True)
+        for repo in (repo_a, repo_b):
+            repo.mkdir(parents=True)
+            (repo / 'package.json').write_text(json.dumps({'packageManager': 'pnpm@' + FIXTURE_PIN}))
+            (repo / 'pnpm-lock.yaml').write_text('lockfileVersion: 9\n')
+            (repo / '.npmrc').write_text('fixture-store=' + str(store) + '\n')
+            with self.records.open('a') as records:
+                records.write(str(repo) + '\tfixture\n')
+        ro_mid.chmod(0o555)
+        self.addCleanup(ro_mid.chmod, 0o755)
         result = self.run_cleanup()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('2 store probes for 2 pinned records; 0 shared in this run', result.stdout)

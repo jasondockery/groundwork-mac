@@ -102,7 +102,10 @@ wider.
 
   Hashed into the key:
   - the proven Corepack context and exact pin;
-  - the filesystem device and whether the record directory is writable;
+  - the filesystem device, whether the record directory is writable, and the
+    highest and contiguous writable ancestors on that same device (because
+    pnpm 11 and 12 fall back to a writable ancestor on the repository's
+    filesystem when the repository cannot hard-link into the pnpm home);
   - `PNPM_HOME`, `XDG_DATA_HOME`, and `XDG_CONFIG_HOME`;
   - the names and values of every `npm_config_*`, `pnpm_config_*` (any
     case), and `PREFIX` variable, hashed and never stored, because they can
