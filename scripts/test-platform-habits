@@ -55,6 +55,9 @@ class HabitsTests(unittest.TestCase):
                               capture_output=True, text=True, timeout=10)
 
     def t3_stubs(self, os_name="Linux"):
+        jq = shutil.which("jq")
+        self.assertIsNotNone(jq, "jq is required to exercise the T3 release lookup")
+        self.env["PATH"] = f"{self.bin}:{Path(jq).parent}:/usr/bin:/bin"
         self.stub("uname", f'case "$1" in -s) echo {os_name};; -m) echo arm64;; esac')
         # The release lookup reads its optional auth header from stdin
         # (--config -); the fixture records that config and argv separately.
@@ -79,16 +82,23 @@ class HabitsTests(unittest.TestCase):
   printf 'HTTP/2 %s\\r\\nx-ratelimit-remaining: %s\\r\\n\\r\\n' "$status" "${RATE_REMAINING:-59}" > "$headers"
   if [[ "$status" != 200 ]]; then
     printf '%s\\n' "${RELEASES_BODY:-Forbidden}" > "$body"
+  elif [[ -n "${RELEASES_JSON:-}" ]]; then
+    if [[ "$page" == 1 ]]; then
+      printf '%s\\n' "$RELEASES_JSON" > "$body"
+    else
+      printf '[]\\n' > "$body"
+    fi
   elif [[ "$page" == "${EMPTY_PAGE:-0}" ]]; then
     printf '[]\\n' > "$body"
   elif [[ "$page" == "${NIGHTLY_PAGE:-1}" ]]; then
-    printf '[\\n  {\\n    "tag_name": "v0.1.6",\\n  },\\n  {\\n    "tag_name": "v0.0.0-nightly.20261018.1",\\n  }\\n]\\n' > "$body"
+    printf '[\\n  {\\n    "url": "https://api.github.com/repos/pingdotgg/t3code/releases/496857738",\\n    "tag_name": "v0.1.6"\\n  },\\n  {\\n    "url": "https://api.github.com/repos/pingdotgg/t3code/releases/496857739",\\n    "tag_name": "v0.0.0-nightly.20261018.1"\\n  }\\n]\\n' > "$body"
   else
-    printf '[\\n  {\\n    "tag_name": "v0.1.%s",\\n  }\\n]\\n' "$page" > "$body"
+    printf '[\\n  {\\n    "tag_name": "v0.1.%s"\\n  }\\n]\\n' "$page" > "$body"
   fi
   printf '%s' "$status"
   exit 0
 fi
+printf '%s\\n' "$*" >> "$FIXTURE_ROOT/curl-installer-argv"
 while [[ $1 != -o ]]; do shift; done
 cat > "$2" <<'INSTALL'
 set -eu
@@ -129,7 +139,7 @@ INSTALL''')
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.home / ".local/bin/t3").exists())
 
-    def stage_t3_api_fallback(self, bad_checksum=False):
+    def stage_t3_api_fallback(self, bad_checksum=False, compact=False):
         self.t3_stubs()
         jq = shutil.which("jq")
         self.assertIsNotNone(jq, "jq is required to exercise the T3 API fallback")
@@ -163,10 +173,26 @@ INSTALL''')
                 },
             ],
         }))
+        releases_payload = [
+            {
+                "url": "https://api.github.com/repos/pingdotgg/t3code/releases/496857738",
+                "tag_name": "v0.1.6",
+            },
+            {
+                "url": "https://api.github.com/repos/pingdotgg/t3code/releases/496857739",
+                "tag_name": f"v{version}",
+            },
+        ]
+        releases_file = self.root / "releases.json"
+        if compact:
+            releases_file.write_text(json.dumps(releases_payload, separators=(",", ":")))
+        else:
+            releases_file.write_text(json.dumps(releases_payload, indent=2) + "\n")
         self.env.update(
             FIXTURE_TARBALL=str(tarball),
             FIXTURE_SUMS=str(sums),
             FIXTURE_TAG=str(tag),
+            FIXTURE_RELEASES=str(releases_file),
             GH_TOKEN="fixture-token-123",
         )
         self.stub("curl", r'''
@@ -205,7 +231,7 @@ case "$url" in
   *'releases?per_page='*)
     page="${url##*page=}"
     printf 'HTTP/2 200\r\nx-ratelimit-remaining: 59\r\n\r\n' > "$headers"
-    printf '[\n  {\n    "tag_name": "v0.0.0-nightly.20261018.1",\n  }\n]\n' > "$output"
+    cp "$FIXTURE_RELEASES" "$output"
     printf '200'
     ;;
   *'/releases/tags/'*)
@@ -372,6 +398,84 @@ esac
         lookups = (self.root / "curl-argv").read_text().splitlines()
         self.assertEqual([line.rsplit("page=", 1)[1] for line in lookups], ["1", "2"])
         self.assertTrue((self.home / ".local/bin/t3").is_file())
+
+    def test_t3_compact_single_line_json_selects_nightly_tag(self):
+        compact_payload = json.dumps(
+            [
+                {
+                    "url": "https://api.github.com/repos/pingdotgg/t3code/releases/496857738",
+                    "tag_name": "v0.1.6",
+                },
+                {
+                    "url": "https://api.github.com/repos/pingdotgg/t3code/releases/496857739",
+                    "tag_name": "v0.0.0-nightly.20261018.1",
+                },
+            ],
+            separators=(",", ":"),
+        )
+        self.t3_stubs()
+        self.env["RELEASES_JSON"] = compact_payload
+        result = self.run_script(self.render_t3("linux"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Installing T3 Code Nightly 0.0.0-nightly.20261018.1", result.stdout)
+        self.assertTrue((self.home / ".local/bin/t3").is_file())
+
+    def test_t3_compact_single_line_json_api_fallback_requests_valid_tag_url(self):
+        self.stage_t3_api_fallback(compact=True)
+        result = self.run_script(self.render_t3("linux"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        argv = (self.root / "curl-argv").read_text()
+        self.assertIn("/releases/tags/v0.0.0-nightly.20261018.1", argv)
+        self.assertNotIn("/releases/tags/vttps://", argv)
+        self.assertNotIn("releases/496857738", argv)
+        self.assertTrue((self.home / ".local/bin/t3").is_symlink())
+
+    def test_t3_no_valid_nightly_tag_never_requests_malformed_url(self):
+        cases = (
+            (
+                "only invalid and non-nightly tags",
+                json.dumps(
+                    [
+                        {
+                            "url": "https://api.github.com/repos/pingdotgg/t3code/releases/496857738",
+                            "tag_name": "v0.1.6",
+                        },
+                        {
+                            "url": "https://api.github.com/repos/pingdotgg/t3code/releases/496857739",
+                            "tag_name": "v0.0.0-nightly.bad",
+                        },
+                        {
+                            "url": "https://api.github.com/repos/pingdotgg/t3code/releases/496857740",
+                            "tag_name": "v../1-nightly.20261018.1",
+                        },
+                        {
+                            "url": "https://api.github.com/repos/pingdotgg/t3code/releases/496857741",
+                            "tag_name": "https://api.github.com/repos/pingdotgg/t3code/releases/496857738",
+                        },
+                    ],
+                    separators=(",", ":"),
+                ),
+                "No T3 Code Nightly release",
+            ),
+            (
+                "non-array json response",
+                json.dumps({"message": "Not Found"}, separators=(",", ":")),
+                "Could not parse the T3 Code releases response",
+            ),
+        )
+        for name, payload, expected_error in cases:
+            with self.subTest(case=name):
+                self.t3_stubs()
+                (self.root / "curl-argv").unlink(missing_ok=True)
+                (self.root / "curl-installer-argv").unlink(missing_ok=True)
+                self.env["RELEASES_JSON"] = payload
+                result = self.run_script(self.render_t3("linux"))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(expected_error, result.stderr)
+                argv = (self.root / "curl-argv").read_text()
+                self.assertNotIn("/releases/tags/", argv)
+                self.assertFalse((self.root / "curl-installer-argv").exists())
+                self.assertFalse((self.home / ".local/bin/t3").exists())
 
     def test_t3_missing_nightly_fails_within_the_page_bound(self):
         for name, settings, pages in (("empty page", {"EMPTY_PAGE": "2", "NIGHTLY_PAGE": "3"}, 2),
