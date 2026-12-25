@@ -335,6 +335,12 @@ skip_platform_only_check() {
 }
 
 fail() {
+  # Disarm the suite TERM trap before exit triggers the EXIT trap. On bash 3.2,
+  # a pending TERM can run between exit and the first line of report_and_cleanup,
+  # abandoning the receipt if the first TERM was consumed inside a sourced
+  # bounded runner's swapped trap.
+  validation_terminating=1
+  trap '' TERM
   fail_reason="$1"
   echo "$1" >&2
   exit 1
@@ -541,8 +547,7 @@ report_and_cleanup() {
   local platform_label platform_arch budget_state report_failed tree_changed
   local passed_count skipped_count failed_count cancelled_count source_observation_complete tree_summary
   local canonical_checks_expected canonical_checks_observed
-  # A second TERM (the supervisor signals the whole group once) must not cut
-  # this receipt-writing cleanup short.
+  # A late or external TERM must not cut this receipt-writing cleanup short.
   trap '' TERM
   if [[ "$status" -ne 0 && -z "$fail_reason" ]]; then
     fail_reason="line $failed_line exited $status: $failed_command"
@@ -792,13 +797,13 @@ PY
   exit "$status"
 }
 trap 'report_and_cleanup "$?" "$LINENO" "$BASH_COMMAND"' EXIT
-# The hard-deadline supervisor stops the suite with TERM. Bash's default TERM
-# action exits without running the EXIT trap, which would lose the receipt and
-# leave the concurrent maintenance group running; exit through it instead.
-# A deadline delivers TERM twice (the group signal and the supervisor's
-# forwarded copy). macOS bash 3.2 can run this trap again while the EXIT trap
-# is starting, and a second exit there would abandon the receipt, so only the
-# first TERM acts, and none acts once report_and_cleanup has started.
+# The hard-deadline supervisor stops the suite with a single group TERM. Bash's
+# default TERM action exits without running the EXIT trap, which would lose the
+# receipt and leave the concurrent maintenance group running; exit through it
+# instead. Guard against any late or external second TERM: macOS bash 3.2 can
+# run this trap while the EXIT trap is starting, and a second exit there would
+# abandon the receipt, so only the first TERM acts, and none acts once fail or
+# report_and_cleanup has started.
 validation_terminating=0
 trap 'if [[ "$validation_terminating" -eq 0 ]]; then
   validation_terminating=1
