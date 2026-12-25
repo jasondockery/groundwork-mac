@@ -2200,18 +2200,18 @@ EOF
     "$brew_output_fixture/cask-malformed.err" \
     || fail "malformed cask metadata error did not name the offending cask and field"
   jq '.casks[0].installed = 123' "$brew_output_fixture/cask-metadata.json" \
-    >"$brew_output_fixture/cask-metadata-bad-installed.json"
+    >"$brew_output_fixture/bad-installed-meta.json"
   if gw_brew_classify_cask_metadata \
-    "$brew_output_fixture/cask-metadata-bad-installed.json" \
+    "$brew_output_fixture/bad-installed-meta.json" \
     "$brew_output_fixture/cask-expected" \
     "$brew_output_fixture/vendor-updater-casks.txt" \
-    "$brew_output_fixture/cask-bad-installed.tsv" \
-    >"$brew_output_fixture/cask-bad-installed.out" \
-    2>"$brew_output_fixture/cask-bad-installed.err"; then
+    "$brew_output_fixture/bad-installed.tsv" \
+    >"$brew_output_fixture/bad-installed.out" \
+    2>"$brew_output_fixture/bad-installed.err"; then
     fail "non-string non-null installed field was accepted"
   fi
   grep -qF 'ordinary-outdated: installed is number' \
-    "$brew_output_fixture/cask-bad-installed.err" \
+    "$brew_output_fixture/bad-installed.err" \
     || fail "non-string installed error did not name the offending cask and field"
   jq '.casks[0].artifacts = [{"app":["Bad|Name.app"]}]' \
     "$brew_output_fixture/cask-metadata.json" \
@@ -2233,7 +2233,7 @@ EOF
   # "installed": null. Classify it as a skipped review item so unrelated
   # formulae and casks can still upgrade, while preserving strict validation
   # for genuinely malformed fields.
-  cat >"$brew_output_fixture/cask-installed-null-metadata.json" <<'EOF'
+  cat >"$brew_output_fixture/installed-null-meta.json" <<'EOF'
 {
   "formulae": [],
   "casks": [
@@ -2242,18 +2242,18 @@ EOF
   ]
 }
 EOF
-  printf '%s\n' codex ordinary-outdated >"$brew_output_fixture/cask-installed-null-expected"
+  printf '%s\n' codex ordinary-outdated >"$brew_output_fixture/installed-null-expected"
   gw_brew_classify_cask_metadata \
-    "$brew_output_fixture/cask-installed-null-metadata.json" \
-    "$brew_output_fixture/cask-installed-null-expected" \
+    "$brew_output_fixture/installed-null-meta.json" \
+    "$brew_output_fixture/installed-null-expected" \
     "$brew_output_fixture/vendor-updater-casks.txt" \
-    "$brew_output_fixture/cask-installed-null.tsv" \
+    "$brew_output_fixture/installed-null.tsv" \
     || fail "a cask with installed: null aborted classification"
   grep -qx $'codex\treview\tbroken-caskroom\tnull\t0.1.0\t' \
-    "$brew_output_fixture/cask-installed-null.tsv" \
+    "$brew_output_fixture/installed-null.tsv" \
     || fail "a cask with installed: null was not classified as review/broken-caskroom"
   grep -qx $'ordinary-outdated\teligible\tordinary\t1.0\t1.1\t' \
-    "$brew_output_fixture/cask-installed-null.tsv" \
+    "$brew_output_fixture/installed-null.tsv" \
     || fail "an unrelated outdated cask was not kept eligible alongside an installed: null cask"
   printf '%s\n' ordinary-outdated >"$brew_output_fixture/cask-wrong-set"
   if gw_brew_classify_cask_metadata \
