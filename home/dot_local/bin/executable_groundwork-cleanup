@@ -139,9 +139,10 @@ orphan_grace="${GROUNDWORK_MAINTENANCE_ORPHAN_GRACE_SECONDS:-5}"
 monthly_days="${GROUNDWORK_PNPM_PRUNE_DAYS:-30}"
 high_water_gib="${GROUNDWORK_PNPM_HIGH_WATER_GIB:-20}"
 high_water_retry_days="${GROUNDWORK_PNPM_HIGH_WATER_RETRY_DAYS:-7}"
+probe_log_retention="${GROUNDWORK_PNPM_PROBE_LOG_RETENTION:-10}"
 
 for numeric_setting in "$deadline" "$observe_deadline" "$discovery_deadline" "$discovery_jobs" "$heartbeat" "$cancel_grace" "$orphan_grace" "$monthly_days" \
-  "$high_water_gib" "$high_water_retry_days"; do
+  "$high_water_gib" "$high_water_retry_days" "$probe_log_retention"; do
   if [[ ! "$numeric_setting" =~ ^[0-9]+$ || "$numeric_setting" -lt 1 ]]; then
     echo "groundwork-cleanup: maintenance deadlines, cadence, and thresholds must be positive integers." >&2
     exit 64
@@ -612,6 +613,55 @@ path_device() {
     bsd) stat -f %d "$1" ;;
     *) return 1 ;;
   esac
+}
+
+path_mtime() {
+  case "$stat_device_style" in
+    gnu) stat -c %Y -- "$1" ;;
+    bsd) stat -f %m -- "$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+prune_pnpm_probe_logs() {
+  local logs_dir="$1" keep_log="${2:-}" keep_limit=$((10#$probe_log_retention))
+  local keep_base="" entry base mtime count=0 target list_file sorted_file
+  [[ -d "$logs_dir" && ! -L "$logs_dir" ]] || return 0
+  [[ -n "$stat_device_style" ]] || return 0
+  if [[ -n "$keep_log" ]]; then
+    keep_base="${keep_log##*/}"
+    keep_limit=$((keep_limit - 1))
+  fi
+  list_file="$probe_dir/probe-logs.unsorted"
+  sorted_file="$probe_dir/probe-logs.sorted"
+  : >"$list_file"
+  for entry in "$logs_dir"/pnpm-offline-probes.*; do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    [[ ! -L "$entry" && -f "$entry" ]] || continue
+    base="${entry##*/}"
+    if [[ -n "$keep_base" && "$base" == "$keep_base" ]]; then
+      continue
+    fi
+    case "$base" in
+      *$'\n'* | *$'\t'*) continue ;;
+    esac
+    mtime="$(path_mtime "$entry" 2>/dev/null)" || continue
+    [[ "$mtime" =~ ^[0-9]+$ ]] || continue
+    printf '%s\t%s\n' "$mtime" "$base" >>"$list_file"
+  done
+  [[ -s "$list_file" ]] || return 0
+  LC_ALL=C sort -t $'\t' -k1,1nr -k2,2r "$list_file" >"$sorted_file" || return 0
+  while IFS=$'\t' read -r _ base; do
+    [[ -n "$base" ]] || continue
+    count=$((count + 1))
+    if [[ "$count" -le "$keep_limit" ]]; then
+      continue
+    fi
+    target="$logs_dir/$base"
+    if [[ ! -L "$target" && -f "$target" ]]; then
+      rm -f -- "$target" || true
+    fi
+  done <"$sorted_file"
 }
 
 # One store-selection input: absent, or a readable regular file whose store-dir
@@ -1440,6 +1490,7 @@ if command -v pnpm >/dev/null 2>&1; then
       write_discovery_cache || echo "  Offline pnpm discovery: the result cache could not be saved; the next run probes every store context." >&2
     fi
   fi
+  probe_log=""
   if [[ -s "$probe_dir/errors" ]]; then
     if [[ "$act" -eq 1 ]]; then
       mkdir -p "$state_dir/logs"
@@ -1450,6 +1501,9 @@ if command -v pnpm >/dev/null 2>&1; then
     else
       echo '  Offline pnpm diagnostics were temporary in report mode; --yes retains a private log.'
     fi
+  fi
+  if [[ "$act" -eq 1 ]]; then
+    prune_pnpm_probe_logs "$state_dir/logs" "$probe_log"
   fi
   build_candidates
 fi
