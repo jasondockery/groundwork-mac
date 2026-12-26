@@ -9,6 +9,7 @@ git config, and a fake gh on PATH. Never touches the real HOME or the network.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -18,6 +19,7 @@ REPO = Path(__file__).resolve().parents[1]
 CORE_CRED = REPO / "core/git-credential"
 INSTALL = REPO / "home/dot_local/share/groundwork/lib/github-https-install.sh"
 DOCTOR = REPO / "home/dot_local/bin/executable_groundwork-doctor"
+MODIFY_ZSHENV = REPO / "home/modify_dot_zshenv"
 GITCONFIG_TMPL = REPO / "home/dot_gitconfig.tmpl"
 RUN_AFTER_TMPL = REPO / "home/run_after_25-github-https-credentials.sh.tmpl"
 DEAD_PROXY = "http://127.0.0.1:9"
@@ -438,6 +440,73 @@ class GitHubHttpsCredentialsTests(unittest.TestCase):
         self.assertEqual(doc_foreign.returncode, 0, doc_foreign.stdout + doc_foreign.stderr)
         self.assertIn(f"FAIL: {self.gh_wrapper} exists and is not the Groundwork gh wrapper", doc_foreign.stdout)
         self.assertIn("fix:", doc_foreign.stdout)
+
+    def test_doctor_checks_non_interactive_zsh_c_gh_resolution(self) -> None:
+        res = self.run_cmd("bash", str(INSTALL), "--core-dir", str(CORE_CRED))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue(self.gh_wrapper.exists())
+
+        if shutil.which("zsh"):
+            # Unmanaged ~/.zshenv prepending fake Homebrew shadows ~/.local/bin/gh in zsh -c
+            # even when the current shell's PATH has ~/.local/bin first.
+            zshenv = self.home / ".zshenv"
+            pro_style = (
+                f'if [ -d "{self.bin_dir}" ]; then\n'
+                f'  export PATH="{self.bin_dir}:$PATH"\n'
+                "fi\n"
+            )
+            zshenv.write_text(pro_style)
+            doc_shadow = self.run_cmd("bash", str(DOCTOR), "--github-https")
+            self.assertEqual(doc_shadow.returncode, 0, doc_shadow.stdout + doc_shadow.stderr)
+            self.assertIn(
+                f"ok: Groundwork gh wrapper is installed at {self.gh_wrapper} and is first on PATH",
+                doc_shadow.stdout,
+            )
+            self.assertIn(
+                f"FAIL: non-interactive zsh -c resolves gh to {self.gh} instead of {self.gh_wrapper}",
+                doc_shadow.stdout,
+            )
+            self.assertIn("~/.zshenv", doc_shadow.stdout)
+
+            # After guarding ~/.zshenv with modify_dot_zshenv, zsh -c resolves the wrapper.
+            guarded = self.run_cmd(str(MODIFY_ZSHENV), input_text=pro_style)
+            self.assertEqual(guarded.returncode, 0, guarded.stderr)
+            zshenv.write_text(guarded.stdout)
+            doc_ok = self.run_cmd("bash", str(DOCTOR), "--github-https")
+            self.assertEqual(doc_ok.returncode, 0, doc_ok.stdout + doc_ok.stderr)
+            self.assertIn(
+                f"ok: non-interactive zsh -c resolves gh to {self.gh_wrapper}",
+                doc_ok.stdout,
+            )
+            self.assertNotIn("FAIL:", doc_ok.stdout)
+
+            # If ~/.zshenv strips gh from PATH completely, doctor reports missing gh in zsh -c.
+            zshenv.write_text("export PATH=/nonexistent\n")
+            doc_missing = self.run_cmd("bash", str(DOCTOR), "--github-https")
+            self.assertEqual(doc_missing.returncode, 0, doc_missing.stdout + doc_missing.stderr)
+            self.assertIn(
+                f"FAIL: non-interactive zsh -c did not find gh on PATH (expected {self.gh_wrapper})",
+                doc_missing.stdout,
+            )
+            self.assertIn("~/.zshenv", doc_missing.stdout)
+            zshenv.unlink()
+
+        # When zsh is absent from PATH, the non-interactive zsh check skips cleanly.
+        no_zsh_bin = self.root / "no-zsh-bin"
+        no_zsh_bin.mkdir()
+        for tool in (
+            "bash", "sh", "git", "tr", "sed", "env", "dirname", "basename",
+            "dd", "awk", "grep", "head", "cat", "uname", "cut", "sort", "od",
+            "find", "mktemp", "rm", "mkdir", "chmod", "mv",
+        ):
+            found = shutil.which(tool)
+            if found:
+                (no_zsh_bin / tool).symlink_to(found)
+        no_zsh_env = dict(self.env, PATH=f"{self.local_bin}:{self.bin_dir}:{no_zsh_bin}")
+        doc_no_zsh = self.run_cmd("bash", str(DOCTOR), "--github-https", env=no_zsh_env)
+        self.assertEqual(doc_no_zsh.returncode, 0, doc_no_zsh.stdout + doc_no_zsh.stderr)
+        self.assertIn("ok: non-interactive zsh -c gh check skipped (zsh not found on PATH)", doc_no_zsh.stdout)
+        self.assertNotIn("FAIL:", doc_no_zsh.stdout)
 
 
 if __name__ == "__main__":

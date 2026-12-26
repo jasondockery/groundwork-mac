@@ -1267,6 +1267,7 @@ scripts = [
     "tests/test_t3_indexeddb_doctor.py",
     "tests/test_commit_identity_guard.py",
     "tests/test_github_https_credentials.py",
+    "tests/test_zshenv_guard.py",
     "tests/test_core_pin.py",
     "tests/test_ci_install_linux_tools.py",
     "tests/test_docker_build_affected.py",
