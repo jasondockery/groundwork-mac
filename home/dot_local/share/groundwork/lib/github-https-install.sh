@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
 # bash 3.2+ (stock macOS). Wire groundwork-core's owner-routed GitHub HTTPS
-# credential helper (core/git-credential/README.md) during setup/apply.
+# credential helper and owner-routed gh CLI wrapper (core/git-credential/README.md)
+# during setup/apply.
 #
 #   github-https-install.sh --core-dir PATH_TO_core_git-credential
 #                           [--accounts-file PATH]
+#                           [--gh-wrapper-dir PATH]
+#
+# Wrapper location:
+#   Defaults to ${GROUNDWORK_GH_WRAPPER_DIR:-$HOME/.local/bin}, which Groundwork's
+#   ~/.zprofile and ~/.zshrc prepend ahead of Homebrew so ~/.local/bin/gh wins on
+#   PATH for interactive shells, login shells, and agent sessions. core's setup
+#   installs it atomically, stays idempotent, refuses to overwrite a non-Groundwork
+#   gh file or symlink, and always records the real gh binary in
+#   github-https.gitconfig.
 #
 # Account map:
 #   Default: jasondockery=jasondockery (the public personal owner).
@@ -28,18 +38,21 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: github-https-install.sh --core-dir PATH [--accounts-file PATH]
+Usage: github-https-install.sh --core-dir PATH [--accounts-file PATH] [--gh-wrapper-dir PATH]
 
 Options:
-  --core-dir PATH       path to the pinned core/git-credential directory
-  --accounts-file PATH  optional local OWNER=ACCOUNT override file
-                        (default: ${XDG_CONFIG_HOME:-$HOME/.config}/groundwork/github-https-accounts.conf)
-  -h, --help            show this help
+  --core-dir PATH        path to the pinned core/git-credential directory
+  --accounts-file PATH   optional local OWNER=ACCOUNT override file
+                         (default: ${XDG_CONFIG_HOME:-$HOME/.config}/groundwork/github-https-accounts.conf)
+  --gh-wrapper-dir PATH  directory to install the owner-routed gh wrapper into
+                         (default: ${GROUNDWORK_GH_WRAPPER_DIR:-$HOME/.local/bin})
+  -h, --help             show this help
 EOF
 }
 
 core_dir=""
 accounts_file="${GROUNDWORK_GITHUB_HTTPS_ACCOUNTS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/groundwork/github-https-accounts.conf}"
+wrapper_dir="${GROUNDWORK_GH_WRAPPER_DIR:-$HOME/.local/bin}"
 
 while (($#)); do
   case "$1" in
@@ -57,6 +70,14 @@ while (($#)); do
         exit 64
       fi
       accounts_file="$2"
+      shift 2
+      ;;
+    --gh-wrapper-dir)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        usage >&2
+        exit 64
+      fi
+      wrapper_dir="$2"
       shift 2
       ;;
     -h | --help)
@@ -205,7 +226,7 @@ if [[ ${#missing_accounts[@]} -gt 0 ]]; then
   exit 0
 fi
 
-setup_args=()
+setup_args=("--install-gh-wrapper" "$wrapper_dir")
 for ((i = 0; i < ${#map_owners[@]}; i++)); do
   setup_args+=("--map" "${map_owners[i]}=${map_accounts[i]}")
 done
