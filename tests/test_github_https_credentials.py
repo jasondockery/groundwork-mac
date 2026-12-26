@@ -25,9 +25,16 @@ DEAD_PROXY = "http://127.0.0.1:9"
 FAKE_GH = r"""#!/bin/sh
 case "$1 $2" in
   "auth token")
-    u=; while [ $# -gt 0 ]; do [ "$1" = -u ] && u=$2; shift; done
+    u=; while [ $# -gt 0 ]; do
+      case "$1" in
+        -u|--user) u=$2; shift 2 ;;
+        --user=*) u=${1#--user=}; shift ;;
+        *) shift ;;
+      esac
+    done
     case " $FAKE_GH_ACCOUNTS " in *" $u "*) echo "tok-$u" ;; *) exit 1 ;; esac ;;
   "auth status")
+    printf 'GH_TOKEN=%s\n' "${GH_TOKEN:-}"
     for a in $FAKE_GH_ACCOUNTS; do echo "  ✓ Logged in to github.com account $a (keyring)"; done ;;
   "auth git-credential")
     [ "$3" = get ] || exit 0
@@ -40,6 +47,8 @@ case "$1 $2" in
   "config set")
     shift 2
     echo "$2" > "$FAKE_GH_STATE/proto" ;;
+  "pr list")
+    printf 'GH_TOKEN=%s GITHUB_TOKEN=%s\n' "${GH_TOKEN:-}" "${GITHUB_TOKEN:-}" ;;
   *) exit 2 ;;
 esac
 """
@@ -66,10 +75,12 @@ class GitHubHttpsCredentialsTests(unittest.TestCase):
         self.gitconfig = self.home / ".gitconfig"
         self.owned = self.home / ".config/groundwork/github-https.gitconfig"
         self.accounts_file = self.home / ".config/groundwork/github-https-accounts.conf"
+        self.local_bin = self.home / ".local/bin"
+        self.gh_wrapper = self.local_bin / "gh"
         self.code_dir = self.home / "code"
         self.code_dir.mkdir()
         self.env = {
-            "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
+            "PATH": f"{self.local_bin}:{self.bin_dir}:{os.environ['PATH']}",
             "HOME": str(self.home),
             "TMPDIR": str(self.root),
             "GIT_CONFIG_SYSTEM": str(self.sysconfig),
@@ -173,29 +184,76 @@ class GitHubHttpsCredentialsTests(unittest.TestCase):
         owned_text = self.owned.read_text()
         self.assertNotIn("insteadOf", owned_text)
         self.assertNotIn("pushInsteadOf", owned_text)
+        # Wrapper is installed into ~/.local/bin/gh while github-https.gitconfig
+        # still records the real gh binary (never the wrapper).
+        self.assertTrue(self.gh_wrapper.exists())
+        self.assertTrue(os.access(self.gh_wrapper, os.X_OK))
+        self.assertIn("# groundwork-gh-owner-wrapper", self.gh_wrapper.read_text()[:128])
+        self.assertIn(f"!{self.gh} auth git-credential", owned_text)
+        self.assertNotIn(f"!{self.gh_wrapper} auth git-credential", owned_text)
 
         # Personal owner -> jasondockery; work org -> work-account; unmapped -> active (jasondockery).
         self.assertEqual(self.fill("jasondockery/groundwork-mac.git")["username"], "jasondockery")
         self.assertEqual(self.fill("work-org/internal-app.git")["username"], "work-account")
         self.assertEqual(self.fill("someone-else/repo.git")["username"], "jasondockery")
 
-        # Second run changes nothing and stays quiet.
+        # Second run changes nothing and stays quiet (even with wrapper first on PATH).
         res2 = self.run_cmd("bash", str(INSTALL), "--core-dir", str(CORE_CRED))
         self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
         self.assertEqual(res2.stdout.strip(), "")
 
-        # Doctor passes outside and inside a repo under GROUNDWORK_CODE_DIR, with no token leakage.
+        # Doctor passes outside and inside repos under GROUNDWORK_CODE_DIR, with no token leakage.
         repo = self.code_dir / "internal-app"
         self.run_cmd("git", "init", "-q", str(repo))
         self.run_cmd("git", "-C", str(repo), "remote", "add", "origin", "https://github.com/work-org/internal-app.git")
+        unmapped_repo = self.code_dir / "third-party"
+        self.run_cmd("git", "init", "-q", str(unmapped_repo))
+        self.run_cmd(
+            "git",
+            "-C",
+            str(unmapped_repo),
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/someone-else/third-party.git",
+        )
         doc = self.run_cmd("bash", str(DOCTOR), "--github-https")
         self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
         self.assertIn("== GitHub HTTPS credentials ==", doc.stdout)
         self.assertIn("ok: jasondockery is logged in to gh", doc.stdout)
         self.assertIn("ok: work-account is logged in to gh", doc.stdout)
         self.assertIn("ok: work-org uses work-account", doc.stdout)
+        self.assertIn("ok: unmapped GitHub owner someone-else (skipped)", doc.stdout)
+        self.assertIn(
+            f"ok: Groundwork gh wrapper is installed at {self.gh_wrapper} and is first on PATH",
+            doc.stdout,
+        )
         self.assertNotIn("FAIL:", doc.stdout)
         self.assertNotIn("tok-", doc.stdout + doc.stderr)
+
+        # Wrapper routes gh commands by repo owner, passes gh auth through,
+        # and leaves explicit GH_TOKEN / GITHUB_TOKEN intact.
+        routed = self.run_cmd("gh", "pr", "list", cwd=repo)
+        self.assertEqual(routed.returncode, 0, routed.stderr)
+        self.assertEqual(routed.stdout.strip(), "GH_TOKEN=tok-work-account GITHUB_TOKEN=")
+
+        auth_pass = self.run_cmd("gh", "auth", "status", cwd=repo)
+        self.assertEqual(auth_pass.returncode, 0, auth_pass.stderr)
+        self.assertIn("GH_TOKEN=\n", auth_pass.stdout)
+
+        explicit_gh = self.run_cmd("gh", "pr", "list", cwd=repo, env=dict(self.env, GH_TOKEN="explicit-tok"))
+        self.assertEqual(explicit_gh.returncode, 0, explicit_gh.stderr)
+        self.assertEqual(explicit_gh.stdout.strip(), "GH_TOKEN=explicit-tok GITHUB_TOKEN=")
+
+        explicit_github = self.run_cmd(
+            "gh", "pr", "list", cwd=repo, env=dict(self.env, GITHUB_TOKEN="explicit-github-tok")
+        )
+        self.assertEqual(explicit_github.returncode, 0, explicit_github.stderr)
+        self.assertEqual(explicit_github.stdout.strip(), "GH_TOKEN= GITHUB_TOKEN=explicit-github-tok")
+
+        # Re-rendering ~/.gitconfig with the wrapper first on PATH stays safe (no recursion).
+        self._render_gitconfig()
+        self.assertEqual(self.fill("someone-else/repo.git")["username"], "jasondockery")
 
     def test_logged_out_mapped_account_skips_cleanly_without_breaking_pushes(self) -> None:
         self.accounts_file.parent.mkdir(parents=True, exist_ok=True)
@@ -207,8 +265,9 @@ class GitHubHttpsCredentialsTests(unittest.TestCase):
         self.assertIn("work-account", res.stderr)
         self.assertIn("skipped", res.stderr)
         self.assertNotIn("tok-", res.stdout + res.stderr)
-        # Owned file was NOT written, so owner helper is not active and cannot quit=1.
+        # Owned file and wrapper were NOT written, so owner helper is not active and cannot quit=1.
         self.assertFalse(self.owned.exists())
+        self.assertFalse(self.gh_wrapper.exists())
 
         # Existing HTTPS credential fill still works via fallback gh helper.
         got = self.fill("jasondockery/groundwork-mac.git", env=env)
@@ -317,6 +376,47 @@ class GitHubHttpsCredentialsTests(unittest.TestCase):
         self.assertEqual(rendered.returncode, 0, rendered.stderr)
         check = self.run_cmd("bash", "-n", input_text=rendered.stdout)
         self.assertEqual(check.returncode, 0, check.stderr)
+
+    def test_non_groundwork_gh_not_overwritten_and_doctor_reports_wrapper_failures(self) -> None:
+        self.local_bin.mkdir(parents=True, exist_ok=True)
+        custom_body = "#!/bin/sh\necho custom-gh\n"
+        self.gh_wrapper.write_text(custom_body)
+        self.gh_wrapper.chmod(0o755)
+
+        # Core refuses to overwrite a non-Groundwork gh; installer surfaces the message
+        # and exits 0 so unrelated apply steps are not aborted.
+        res = self.run_cmd("bash", str(INSTALL), "--core-dir", str(CORE_CRED))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("refusing to overwrite existing non-Groundwork file", res.stderr)
+        self.assertEqual(self.gh_wrapper.read_text(), custom_body)
+
+        # Install cleanly after removing the custom file, then test doctor failure modes.
+        self.gh_wrapper.unlink()
+        res_ok = self.run_cmd("bash", str(INSTALL), "--core-dir", str(CORE_CRED))
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        self.assertTrue(self.gh_wrapper.exists())
+
+        # Shadowed on PATH (real gh ahead of ~/.local/bin).
+        shadow_env = dict(self.env, PATH=f"{self.bin_dir}:{self.local_bin}:{os.environ['PATH']}")
+        doc_shadow = self.run_cmd("bash", str(DOCTOR), "--github-https", env=shadow_env)
+        self.assertEqual(doc_shadow.returncode, 0, doc_shadow.stdout + doc_shadow.stderr)
+        self.assertIn(f"FAIL: Groundwork gh wrapper at {self.gh_wrapper} is shadowed by {self.gh} on PATH", doc_shadow.stdout)
+        self.assertIn("fix:", doc_shadow.stdout)
+
+        # Missing wrapper while owned file exists.
+        self.gh_wrapper.unlink()
+        doc_missing = self.run_cmd("bash", str(DOCTOR), "--github-https")
+        self.assertEqual(doc_missing.returncode, 0, doc_missing.stdout + doc_missing.stderr)
+        self.assertIn(f"FAIL: Groundwork gh wrapper is not installed at {self.gh_wrapper}", doc_missing.stdout)
+        self.assertIn("fix:", doc_missing.stdout)
+
+        # Non-Groundwork file at ~/.local/bin/gh while owned file exists.
+        self.gh_wrapper.write_text(custom_body)
+        self.gh_wrapper.chmod(0o755)
+        doc_foreign = self.run_cmd("bash", str(DOCTOR), "--github-https")
+        self.assertEqual(doc_foreign.returncode, 0, doc_foreign.stdout + doc_foreign.stderr)
+        self.assertIn(f"FAIL: {self.gh_wrapper} exists and is not the Groundwork gh wrapper", doc_foreign.stdout)
+        self.assertIn("fix:", doc_foreign.stdout)
 
 
 if __name__ == "__main__":

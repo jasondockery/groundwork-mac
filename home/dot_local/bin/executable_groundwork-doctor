@@ -72,12 +72,14 @@ Sections (all run by default):
                 attribution).
   GitHub HTTPS credentials
                 the groundwork-core owner-routed GitHub HTTPS credential helper
-                (core/git-credential/check-github-https.sh): whether
-                ~/.config/groundwork/github-https.gitconfig is included and not
-                shadowed, whether the installed helper is executable, whether
-                every mapped account is logged in to gh, and nonce-probe routing
-                outside and inside repositories under your code directory.
-                Read-only; prints no tokens.
+                (core/git-credential/check-github-https.sh) and owner-routed gh
+                CLI wrapper: whether ~/.config/groundwork/github-https.gitconfig
+                is included and not shadowed, whether the installed helper is
+                executable, whether every mapped account is logged in to gh,
+                nonce-probe routing outside and inside repositories under your
+                code directory, and whether the Groundwork gh wrapper is
+                installed in ~/.local/bin and is first on PATH. Read-only;
+                prints no tokens.
   Browser       whether Brave is installed on a desktop Mac, whether it is the
                 default browser, and whether its policy profile is installed.
                 An existing Chrome install is reported as unmanaged and is
@@ -1559,6 +1561,50 @@ gw_doctor_github_https_check_script() {
   printf '%s/core/git-credential/check-github-https.sh\n' "$working_tree"
 }
 
+gw_doctor_is_gh_wrapper() {
+  local f="$1" l1="" l2=""
+  [[ -r "$f" && ! -d "$f" ]] || return 1
+  {
+    IFS= read -r l1 || true
+    IFS= read -r l2 || true
+  } <<EOF
+$(dd if="$f" bs=128 count=1 2>/dev/null | tr -d '\0')
+EOF
+  [[ "$l1" == "# groundwork-gh-owner-wrapper" || "$l2" == "# groundwork-gh-owner-wrapper" ]]
+}
+
+gw_doctor_check_gh_wrapper() {
+  local wrapper_dir="${GROUNDWORK_GH_WRAPPER_DIR:-$HOME/.local/bin}"
+  local wrapper_path="$wrapper_dir/gh"
+  local first_gh=""
+  if [[ ! -e "$wrapper_path" && ! -L "$wrapper_path" ]]; then
+    printf '  FAIL: Groundwork gh wrapper is not installed at %s\n' "$wrapper_path"
+    printf "    fix: run 'chezmoi apply' or 'groundwork-update' to install it\n"
+    return 0
+  fi
+  if [[ -d "$wrapper_path" ]] || ! gw_doctor_is_gh_wrapper "$wrapper_path"; then
+    printf '  FAIL: %s exists and is not the Groundwork gh wrapper\n' "$wrapper_path"
+    printf "    fix: inspect or move %s, then run 'chezmoi apply' or 'groundwork-update'\n" "$wrapper_path"
+    return 0
+  fi
+  if [[ ! -x "$wrapper_path" ]]; then
+    printf '  FAIL: Groundwork gh wrapper at %s is not executable\n' "$wrapper_path"
+    printf "    fix: chmod 0755 %s (or run 'chezmoi apply')\n" "$wrapper_path"
+    return 0
+  fi
+  first_gh="$(type -P gh 2>/dev/null || true)"
+  if [[ -n "$first_gh" && "$first_gh" -ef "$wrapper_path" ]]; then
+    printf '  ok: Groundwork gh wrapper is installed at %s and is first on PATH\n' "$wrapper_path"
+  elif [[ -z "$first_gh" ]]; then
+    printf '  FAIL: Groundwork gh wrapper is installed at %s, but no gh is on PATH\n' "$wrapper_path"
+    printf '    fix: ensure %s is on PATH (check ~/.zprofile and ~/.zshrc)\n' "$wrapper_dir"
+  else
+    printf '  FAIL: Groundwork gh wrapper at %s is shadowed by %s on PATH\n' "$wrapper_path" "$first_gh"
+    printf '    fix: put %s ahead of %s on PATH (check ~/.zprofile, ~/.zshrc, and mise shims)\n' \
+      "$wrapper_dir" "$(dirname "$first_gh")"
+  fi
+}
+
 github_https_section() {
   heading "GitHub HTTPS credentials"
   local check_script owned_file accounts_file code_dir
@@ -1582,6 +1628,7 @@ github_https_section() {
     root_args=(--root "$code_dir")
   fi
   bash "$check_script" ${root_args[@]+"${root_args[@]}"} 2>&1 | sed 's/^/  /' || true
+  gw_doctor_check_gh_wrapper
 }
 
 path_shadow_section() {
