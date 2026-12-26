@@ -19337,10 +19337,10 @@ PY
 
   check "Codex skill metadata"
   compass_skill_metadata="$(node -e '
-    const receipt = require("./.compass/receipt.json")
-    process.stdout.write(receipt.includedFiles
+    const lock = require("./.compass/compass.lock.json")
+    process.stdout.write(lock.files
       .map((entry) => entry.path)
-      .filter((path) => path.endsWith("/agents/openai.yaml"))
+      .filter((p) => p.endsWith("/agents/openai.yaml"))
       .join("\n"))
   ')"
   allowed_openai_metadata='^[[:space:]]*$|^[[:space:]]*#|^interface:[[:space:]]*$|^[[:space:]]+display_name:[[:space:]]*"[^"]+"[[:space:]]*$'
