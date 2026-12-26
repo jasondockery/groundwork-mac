@@ -438,4 +438,47 @@ status_channel_exception_group="$(<"$fixture/status-channel-exception-group")"
 assert_process_group_gone "$status_channel_exception_group"
 rm -f "$fixture/status-channel-exception-group"
 
+# A hard deadline signals the process group once and must not forward a second
+# TERM to the running child from the supervisor process.
+cat >"$fixture/count-term" <<'PY'
+#!/usr/bin/env python3
+import pathlib
+import signal
+import sys
+import time
+
+count_file = pathlib.Path(sys.argv[1])
+count = 0
+
+
+def on_term(_signum, _frame):
+    global count
+    count += 1
+    with count_file.open("a", encoding="utf-8") as handle:
+        handle.write(f"{count}\n")
+
+
+signal.signal(signal.SIGTERM, on_term)
+while count == 0:
+    time.sleep(0.05)
+deadline = time.monotonic() + 0.3
+while time.monotonic() < deadline:
+    time.sleep(0.05)
+raise SystemExit(143)
+PY
+chmod +x "$fixture/count-term"
+: >"$fixture/term-count"
+set +e
+"$runner" --seconds 1 --grace-seconds 2 -- \
+  "$fixture/count-term" "$fixture/term-count" \
+  >"$fixture/single-term.out" 2>"$fixture/single-term.err"
+status=$?
+set -e
+[[ "$status" -eq 124 ]]
+term_deliveries="$(wc -l <"$fixture/term-count" | tr -d '[:space:]')"
+[[ "$term_deliveries" -eq 1 ]] || {
+  echo "expected 1 TERM delivery on deadline, observed $term_deliveries" >&2
+  exit 1
+}
+
 echo "ok: validation deadline is bounded and removes hostile process groups"

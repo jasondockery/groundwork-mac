@@ -116,7 +116,6 @@ def supervise(
 
     released = False
     requested_signal: int | None = None
-    child: subprocess.Popen[bytes] | None = None
 
     def request_release(_signum: int, _frame: object) -> None:
         nonlocal released
@@ -126,11 +125,10 @@ def supervise(
         nonlocal requested_signal
         if requested_signal is None:
             requested_signal = signum
-        if child is not None and child.poll() is None:
-            try:
-                child.send_signal(signum)
-            except ProcessLookupError:
-                pass
+        # Do not forward signum to child: stop_group, force_stop_group, and
+        # owner-death cleanup signal the entire process group with os.killpg,
+        # so a running child already receives the signal once. Forwarding it
+        # here delivers a second TERM that can race with bash 3.2's EXIT trap.
 
     signal.signal(RELEASE_SIGNAL, request_release)
     for signum in HANDLED_SIGNALS:
