@@ -86,6 +86,7 @@ groundwork-karabiner-restart	command	executable	macos	desktop	karabiner	troubles
 groundwork-doctor --node-toolchain	command	executable	all	all	-	platforms.html
 groundwork-doctor --ai-tools	command	executable	all	all	-	platforms.html
 groundwork-doctor --commit-identity	command	executable	all	all	-	platforms.html
+groundwork-doctor --github-https	command	executable	all	all	-	platforms.html
 groundwork-doctor --storage	command	executable	all	all	-	platforms.html
 groundwork-colima-start	command	executable	macos	all	colima	commands.html
 groundwork-docker-tidy	command	executable	all	all	docker	platforms.html

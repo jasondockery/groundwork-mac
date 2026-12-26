@@ -393,7 +393,7 @@
       </div>
 
       <h3>Pulling without prompts — the gh credential helper</h3>
-      <p>GitHub stopped accepting passwords years ago, so Git authenticates through <strong>gh</strong> for HTTPS remotes. The setup bakes <code>gh</code> in as Git's credential helper (in the managed git config, so it survives every <code>chezmoi apply</code>) for your own GitHub repos after you run <code>gh auth login --git-protocol https</code>. SSH remotes are still fine when your <code>~/.ssh/config</code> clearly maps the right key to the right GitHub account.</p>
+      <p>GitHub stopped accepting passwords years ago, so Git authenticates through <strong>gh</strong> for HTTPS remotes. The setup bakes <code>gh</code> in as Git's credential helper (in the managed git config, so it survives every <code>chezmoi apply</code>) for your own GitHub repos after you run <code>gh auth login --git-protocol https</code>, and includes <code>~/.config/groundwork/github-https.gitconfig</code> for groundwork-core&apos;s owner-routed credential helper when all mapped accounts are signed in (optional extra per-machine mappings go in <code>~/.config/groundwork/github-https-accounts.conf</code>). Check routing with <code>groundwork-doctor --github-https</code>. SSH remotes are still fine when your <code>~/.ssh/config</code> clearly maps the right key to the right GitHub account.</p>
       <p>You may see <code>gh auth setup-git</code> in GitHub CLI guidance. It writes the same kind of credential-helper block for an unmanaged Git config; Groundwork already renders that block, so running it here is normally unnecessary and the next apply would restore the managed version.</p>
 
       <h2><span class="hash" aria-hidden="true">#</span>Going deeper: a ladder, not a pile</h2>
