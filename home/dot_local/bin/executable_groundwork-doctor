@@ -1574,6 +1574,8 @@ github_https_section() {
   fi
   if [[ ! -f "$owned_file" ]]; then
     note "$owned_file is absent; owner-routed GitHub HTTPS credentials are not active (setup skips when gh is missing or a mapped account is logged out, so existing pushes continue via gh's active account)."
+    note "To activate: sign in to each mapped account with 'gh auth login --hostname github.com --git-protocol https', then run 'chezmoi apply' or 'groundwork-update'."
+    return 0
   fi
   code_dir="${GROUNDWORK_CODE_DIR:-$HOME/code}"
   if [[ -d "$code_dir" ]]; then

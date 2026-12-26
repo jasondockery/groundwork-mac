@@ -216,10 +216,54 @@ class GitHubHttpsCredentialsTests(unittest.TestCase):
         got_work = self.fill("work-org/internal-app.git", env=env)
         self.assertEqual(got_work["username"], "jasondockery")
 
-        # Doctor stays read-only and notes the absent owned file.
+        # Doctor stays read-only, notes the absent owned file, and emits no false FAIL lines.
         doc = self.run_cmd("bash", str(DOCTOR), "--github-https", env=env)
         self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
         self.assertIn("is absent", doc.stdout)
+        self.assertIn("gh auth login", doc.stdout)
+        self.assertNotIn("FAIL:", doc.stdout)
+        self.assertNotIn("tok-", doc.stdout + doc.stderr)
+
+    def test_post_install_logout_leaves_existing_owned_file_and_warns_accurately(self) -> None:
+        self.accounts_file.parent.mkdir(parents=True, exist_ok=True)
+        self.accounts_file.write_text("work-org=work-account\n")
+
+        # Install while both accounts are logged in.
+        res = self.run_cmd("bash", str(INSTALL), "--core-dir", str(CORE_CRED))
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue(self.owned.exists())
+        before_bytes = self.owned.read_bytes()
+
+        # Later, work-account logs out; rerunning install exits 0, leaves the owned file
+        # unchanged, and warns accurately about fail-closed behavior (not "keep working").
+        logged_out_env = dict(self.env, FAKE_GH_ACCOUNTS="jasondockery")
+        res2 = self.run_cmd("bash", str(INSTALL), "--core-dir", str(CORE_CRED), env=logged_out_env)
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        self.assertIn("work-account", res2.stderr)
+        self.assertIn("already exists and was left unchanged", res2.stderr)
+        self.assertIn("fail closed", res2.stderr)
+        self.assertNotIn("keep working", res2.stderr)
+        self.assertNotIn("tok-", res2.stdout + res2.stderr)
+        self.assertEqual(self.owned.read_bytes(), before_bytes)
+
+        # Mapped logged-out owner fails closed (quit=1), while logged-in and unmapped owners work.
+        failed = self.run_cmd(
+            "git",
+            "credential",
+            "fill",
+            env=logged_out_env,
+            input_text="protocol=https\nhost=github.com\npath=work-org/internal-app.git\n\n",
+        )
+        self.assertEqual(failed.returncode, 128)
+        self.assertIn("told us to quit", failed.stderr)
+        self.assertEqual(self.fill("jasondockery/groundwork-mac.git", env=logged_out_env)["username"], "jasondockery")
+        self.assertEqual(self.fill("someone-else/repo.git", env=logged_out_env)["username"], "jasondockery")
+
+        # Doctor invokes core's check-github-https.sh (file exists) and reports FAIL for work-account.
+        doc = self.run_cmd("bash", str(DOCTOR), "--github-https", env=logged_out_env)
+        self.assertEqual(doc.returncode, 0, doc.stdout + doc.stderr)
+        self.assertIn("FAIL:", doc.stdout)
+        self.assertIn("work-account, which is not logged in", doc.stdout)
         self.assertNotIn("tok-", doc.stdout + doc.stderr)
 
     def test_missing_gh_missing_core_and_bad_override_skip_cleanly(self) -> None:

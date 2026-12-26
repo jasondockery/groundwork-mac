@@ -100,8 +100,9 @@
 # Owner-routed GitHub HTTPS credentials (groundwork-core git-credential/).
 # Absent when setup is skipped (for example, a mapped account is logged out);
 # git ignores missing [include] targets and falls back to the block above.
+{{- $xdgConfig := env "XDG_CONFIG_HOME" }}
 [include]
-    path = ~/.config/groundwork/github-https.gitconfig
+    path = {{ if $xdgConfig }}{{ $xdgConfig }}{{ else }}~/.config{{ end }}/groundwork/github-https.gitconfig
     path = ~/.gitconfig.local
 {{- if and (eq .chezmoi.os "darwin") (ne .password_manager "none") (ne .signingkey "") }}
 

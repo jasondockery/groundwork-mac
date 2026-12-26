@@ -11,7 +11,7 @@
 #     ${XDG_CONFIG_HOME:-$HOME/.config}/groundwork/github-https-accounts.conf
 #   (override path with --accounts-file or GROUNDWORK_GITHUB_HTTPS_ACCOUNTS_FILE).
 #   That file lists only settings that differ from or extend the default
-#   (for example, a work Mac's UTK/SWORPS org=account lines), one OWNER=ACCOUNT
+#   (for example, a work Mac's work-org=work-account lines), one OWNER=ACCOUNT
 #   pair per line, with optional # comments explaining each entry.
 #
 # Safety:
@@ -84,6 +84,20 @@ trim() {
   s="${s%"${s##*[![:space:]]}"}"
   printf '%s' "$s"
 }
+valid_owner_account() {
+  local LC_ALL=C owner="$1" account="$2"
+  case "$owner" in
+    [a-z]*) ;;
+    *) return 1 ;;
+  esac
+  case "$owner$account" in
+    *[!A-Za-z0-9-]*) return 2 ;;
+  esac
+  if [[ -z "$account" || "${account#-}" != "$account" ]]; then
+    return 3
+  fi
+  return 0
+}
 
 setup_script="$core_dir/setup-github-https.sh"
 helper_script="$core_dir/owner-credential-helper.sh"
@@ -126,23 +140,23 @@ if [[ -f "$accounts_file" ]]; then
     esac
     owner="$(lower "$(trim "${line%%=*}")")"
     account="$(trim "${line#*=}")"
-    case "$owner" in
-      [a-z]*) ;;
-      *)
+    valid_rc=0
+    valid_owner_account "$owner" "$account" || valid_rc=$?
+    case "$valid_rc" in
+      0) ;;
+      1)
         warn "$accounts_file:$line_no: owner must start with a letter ($owner); nothing was changed."
         exit 0
         ;;
-    esac
-    case "$owner$account" in
-      *[!A-Za-z0-9-]*)
+      2)
         warn "$accounts_file:$line_no: owner and account must use letters, digits, and hyphens; nothing was changed."
         exit 0
         ;;
+      *)
+        warn "$accounts_file:$line_no: invalid account name; nothing was changed."
+        exit 0
+        ;;
     esac
-    if [[ -z "$account" || "${account#-}" != "$account" ]]; then
-      warn "$accounts_file:$line_no: invalid account name; nothing was changed."
-      exit 0
-    fi
     set_mapping "$owner" "$account"
   done <"$accounts_file"
 fi
@@ -172,6 +186,7 @@ for account in "${map_accounts[@]}"; do
 done
 
 if [[ ${#missing_accounts[@]} -gt 0 ]]; then
+  owned_file="${XDG_CONFIG_HOME:-$HOME/.config}/groundwork/github-https.gitconfig"
   missing_list=""
   for account in "${missing_accounts[@]}"; do
     if [[ -n "$missing_list" ]]; then
@@ -181,7 +196,11 @@ if [[ ${#missing_accounts[@]} -gt 0 ]]; then
     fi
   done
   warn "mapped gh account(s) not logged in: ${missing_list}."
-  warn "skipped owner-routed GitHub HTTPS setup so existing git pushes and fetches keep working."
+  if [[ -f "$owned_file" ]]; then
+    warn "$owned_file already exists and was left unchanged; owners already mapped to a logged-out account will fail closed until you sign back in (or remove $owned_file to fall back to gh's active account)."
+  else
+    warn "skipped owner-routed GitHub HTTPS setup so existing git pushes and fetches keep working."
+  fi
   warn "sign in with 'gh auth login --hostname github.com --git-protocol https', then rerun 'chezmoi apply'."
   exit 0
 fi
