@@ -1173,6 +1173,132 @@ exec "$@"
         for path in seeded:
             self.assertTrue(path.exists(), f'symlinked logs dir entry removed: {path}')
 
+    def make_direct_pnpm(self, path, version, generation):
+        store = self.stores / generation
+        store.mkdir(exist_ok=True)
+        self.script(path, f'''printf 'fallback-pnpm({version}) %s at %s network=%s prompt=%s MISE_OFFLINE=%s\\n' \\
+  "$*" "$PWD" "${{COREPACK_ENABLE_NETWORK:-unset}}" "${{COREPACK_ENABLE_DOWNLOAD_PROMPT:-unset}}" \\
+  "${{MISE_OFFLINE-unset}}" >>"$REVIEW_CALLS"
+store_base=""
+if [[ "${{1:-}}" == --store-dir ]]; then
+  store_base="$2"
+  shift 2
+fi
+case "$*" in
+--version) printf '%s\\n' '{version}' ;;
+'store path')
+  if [[ -n "$store_base" ]]; then
+    printf '%s/{generation}\\n' "$store_base"
+  else
+    printf '%s\\n' '{store}'
+  fi
+  ;;
+'store prune'*) ;;
+*) exit 64 ;;
+esac''')
+        return store
+
+    def test_corepack_miss_falls_back_to_compatible_mise_or_homebrew_pnpm(self):
+        # (a1) Corepack offline cache miss for pnpm@12.30.1 falls back to an
+        # installed mise pnpm@11.4.0 sharing the v11 store ABI.
+        repo = self.repository('sworps-uncached', offline=True, pin='12.30.1', generation='v11')
+        (repo / 'pnpm-lock.yaml').write_text('lockfileVersion: 9\n')
+        mise_pnpm = self.root / 'mise-installs/pnpm/11.4.0/bin/pnpm'
+        store_v11 = self.make_direct_pnpm(mise_pnpm, '11.4.0', 'v11')
+        self.script(self.bin / 'mise', f'''printf 'mise %s offline=%s auto=%s exec=%s not-found=%s task=%s\\n' \\
+  "$*" "${{MISE_OFFLINE-unset}}" "${{MISE_AUTO_INSTALL-unset}}" "${{MISE_EXEC_AUTO_INSTALL-unset}}" \\
+  "${{MISE_NOT_FOUND_AUTO_INSTALL-unset}}" "${{MISE_TASK_RUN_AUTO_INSTALL-unset}}" >>"$REVIEW_CALLS"
+case "$*" in
+'which pnpm') printf '%s\\n' '{mise_pnpm}' ;;
+*) exit 1 ;;
+esac''')
+        result = self.run_cleanup('--yes')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(str(store_v11), result.stdout)
+        self.assertIn('offline fallback via mise', result.stdout)
+        self.assertIn('Stores pruned: 1', result.stdout)
+        calls = self.calls.read_text()
+        self.assertIn('fallback-pnpm(11.4.0) --store-dir ' + str(self.stores) + ' store prune', calls)
+        for line in calls.splitlines():
+            if line.startswith('fallback-pnpm('):
+                self.assertIn('network=0 prompt=0 MISE_OFFLINE=1', line)
+            if line.startswith('mise which pnpm'):
+                self.assertIn('offline=1 auto=0 exec=0 not-found=0 task=0', line)
+
+        # (a2) Primary pnpm store path succeeds (v11) while pnpm --version fails
+        # (version-error); fallback picks an installed Homebrew pnpm@12.30.1.
+        self.records.write_text('')
+        self.calls.unlink(missing_ok=True)
+        (self.home / '.local/state/groundwork/pnpm-prune-last-success').unlink(missing_ok=True)
+        self.script(self.bin / 'mise', 'exit 1')
+        repo_ve = self.repository('sworps-version-error', offline=False, pin='12.30.1', generation='v11')
+        proxy = (self.bin / 'pnpm').resolve()
+        self.script(proxy, '''printf 'pnpm %s at %s network=%s prompt=%s\\n' "$*" "$PWD" "${COREPACK_ENABLE_NETWORK:-unset}" "${COREPACK_ENABLE_DOWNLOAD_PROMPT:-unset}" >>"$REVIEW_CALLS"
+case "$*" in
+'store path') sed -n 's/^fixture-store=//p' .npmrc ;;
+--version) echo 'pnpm version unavailable offline' >&2; exit 1 ;;
+*) exit 64 ;;
+esac''')
+        brew_prefix = self.root / 'homebrew/opt/pnpm'
+        brew_pnpm = brew_prefix / 'bin/pnpm'
+        self.make_direct_pnpm(brew_pnpm, '12.30.1', 'v11')
+        self.script(self.bin / 'brew', f'''case "$*" in
+--cache) printf '%s\\n' "$HOME/cache" ;;
+'--prefix pnpm') printf '%s\\n' '{brew_prefix}' ;;
+*) printf 'brew %s\\n' "$*" >>"$REVIEW_CALLS" ;;
+esac''')
+        result_ve = self.run_cleanup('--yes')
+        self.assertEqual(result_ve.returncode, 0, result_ve.stdout + result_ve.stderr)
+        self.assertIn(str(repo_ve), result_ve.stdout)
+        self.assertIn('offline fallback via homebrew', result_ve.stdout)
+        self.assertIn('Stores pruned: 1', result_ve.stdout)
+        calls_ve = self.calls.read_text()
+        self.assertIn('fallback-pnpm(12.30.1) --store-dir ' + str(self.stores) + ' store prune', calls_ve)
+
+    def test_incompatible_installed_pnpm_major_or_store_abi_refuses_safely(self):
+        # (b) Pinned pnpm@12.30.1 (v11 ABI) with only incompatible installed
+        # binaries (mise pnpm@10.5.0 -> v10, Homebrew pnpm@13.0.0 -> v13) must
+        # refuse safely and create no automatic candidate.
+        self.repository('sworps-incompatible', offline=True, pin='12.30.1', generation='v11')
+        mise_pnpm = self.root / 'mise-installs/pnpm/10.5.0/bin/pnpm'
+        self.make_direct_pnpm(mise_pnpm, '10.5.0', 'v10')
+        self.script(self.bin / 'mise', f'''case "$*" in
+'which pnpm') printf '%s\\n' '{mise_pnpm}' ;;
+*) exit 1 ;;
+esac''')
+        brew_prefix = self.root / 'homebrew/opt/pnpm'
+        brew_pnpm = brew_prefix / 'bin/pnpm'
+        self.make_direct_pnpm(brew_pnpm, '13.0.0', 'v13')
+        self.script(self.bin / 'brew', f'''case "$*" in
+--cache) printf '%s\\n' "$HOME/cache" ;;
+'--prefix pnpm') printf '%s\\n' '{brew_prefix}' ;;
+*) printf 'brew %s\\n' "$*" >>"$REVIEW_CALLS" ;;
+esac''')
+        result = self.run_cleanup('--yes')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('incompatible with expected store ABI v11; no automatic candidate was created', result.stdout)
+        self.assertIn('no exact pinned repository selected a trusted automatic store', result.stdout)
+        self.assertNotIn(' store prune', self.calls.read_text())
+
+    def test_no_installed_fallback_pnpm_reports_unavailable_cleanly(self):
+        # (c) Primary pnpm store path succeeds while pnpm --version fails, and
+        # neither mise nor Homebrew has an installed pnpm binary: report
+        # "unavailable" cleanly and create no automatic candidate.
+        self.repository('sworps-no-fallback', offline=False, pin='12.30.1', generation='v11')
+        proxy = (self.bin / 'pnpm').resolve()
+        self.script(proxy, '''printf 'pnpm %s at %s\\n' "$*" "$PWD" >>"$REVIEW_CALLS"
+case "$*" in
+'store path') sed -n 's/^fixture-store=//p' .npmrc ;;
+--version) echo 'version probe failed' >&2; exit 1 ;;
+*) exit 64 ;;
+esac''')
+        result = self.run_cleanup('--yes')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('resolved a store but its pnpm version was unavailable; no automatic candidate was created',
+                      result.stdout)
+        self.assertIn('no exact pinned repository selected a trusted automatic store', result.stdout)
+        self.assertNotIn(' store prune', self.calls.read_text())
+
 def _run_test_method(name):
     result = unittest.TestResult()
     OfflineTests(name).run(result)
