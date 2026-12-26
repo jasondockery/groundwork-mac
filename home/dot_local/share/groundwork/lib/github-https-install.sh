@@ -9,8 +9,9 @@
 #
 # Wrapper location:
 #   Defaults to ${GROUNDWORK_GH_WRAPPER_DIR:-$HOME/.local/bin}, which Groundwork's
-#   ~/.zprofile and ~/.zshrc prepend ahead of Homebrew so ~/.local/bin/gh wins on
-#   PATH for interactive shells, login shells, and agent sessions. core's setup
+#   ~/.zshenv, ~/.zprofile, and ~/.zshrc keep ahead of Homebrew so ~/.local/bin/gh
+#   wins on PATH for interactive shells, login shells, and non-interactive zsh -c
+#   agent sessions. core's setup
 #   installs it atomically, stays idempotent, refuses to overwrite a non-Groundwork
 #   gh file or symlink, and always records the real gh binary in
 #   github-https.gitconfig.

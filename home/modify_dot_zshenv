@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Preserve every user-added line in ~/.zshenv while ensuring one idempotent
+# Groundwork block keeps $HOME/.local/bin ahead of Homebrew in non-login,
+# non-interactive zsh -c invocations.
+awk '
+  function emit_block() {
+    print "# >>> groundwork local-bin PATH >>>"
+    print "if [ -d \"$HOME/.local/bin\" ]; then"
+    print "  case \":${PATH:-}:\" in"
+    print "    \":$HOME/.local/bin:\"*) ;;"
+    print "    *)"
+    print "      _gw_path=\":${PATH:-}:\""
+    print "      while :; do"
+    print "        case \"$_gw_path\" in"
+    print "          *\":$HOME/.local/bin:\"*) _gw_path=\"${_gw_path%%\":$HOME/.local/bin:\"*}\":\"${_gw_path#*\":$HOME/.local/bin:\"}\" ;;"
+    print "          *) break ;;"
+    print "        esac"
+    print "      done"
+    print "      _gw_path=\"${_gw_path#:}\""
+    print "      _gw_path=\"${_gw_path%:}\""
+    print "      export PATH=\"$HOME/.local/bin${_gw_path:+:$_gw_path}\""
+    print "      unset _gw_path"
+    print "      ;;"
+    print "  esac"
+    print "fi"
+    print "# <<< groundwork local-bin PATH <<<"
+  }
+
+  BEGIN {
+    start_marker = "# >>> groundwork local-bin PATH >>>"
+    end_marker = "# <<< groundwork local-bin PATH <<<"
+    in_block = 0
+    found_block = 0
+    out_count = 0
+    err = 0
+  }
+
+  $0 == start_marker {
+    if (in_block) {
+      print "Groundwork: ~/.zshenv was preserved: nested groundwork local-bin PATH marker" > "/dev/stderr"
+      err = 1
+      exit 1
+    }
+    in_block = 1
+    if (!found_block) {
+      found_block = 1
+      out[++out_count] = "__GW_BLOCK__"
+    }
+    next
+  }
+
+  $0 == end_marker {
+    if (!in_block) {
+      print "Groundwork: ~/.zshenv was preserved: unmatched groundwork local-bin PATH end marker" > "/dev/stderr"
+      err = 1
+      exit 1
+    }
+    in_block = 0
+    next
+  }
+
+  in_block { next }
+
+  {
+    out[++out_count] = $0
+  }
+
+  END {
+    if (err) exit 1
+    if (in_block) {
+      print "Groundwork: ~/.zshenv was preserved: unclosed groundwork local-bin PATH marker" > "/dev/stderr"
+      exit 1
+    }
+    for (i = 1; i <= out_count; i++) {
+      if (out[i] == "__GW_BLOCK__") {
+        emit_block()
+      } else {
+        print out[i]
+      }
+    }
+    if (!found_block) {
+      if (out_count > 0 && out[out_count] != "") {
+        print ""
+      }
+      emit_block()
+    }
+  }
+'

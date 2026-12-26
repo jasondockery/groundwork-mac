@@ -1576,7 +1576,7 @@ EOF
 gw_doctor_check_gh_wrapper() {
   local wrapper_dir="${GROUNDWORK_GH_WRAPPER_DIR:-$HOME/.local/bin}"
   local wrapper_path="$wrapper_dir/gh"
-  local first_gh=""
+  local first_gh="" zsh_bin="" zsh_gh=""
   if [[ ! -e "$wrapper_path" && ! -L "$wrapper_path" ]]; then
     printf '  FAIL: Groundwork gh wrapper is not installed at %s\n' "$wrapper_path"
     printf "    fix: run 'chezmoi apply' or 'groundwork-update' to install it\n"
@@ -1602,11 +1602,27 @@ gw_doctor_check_gh_wrapper() {
     printf '  ok: Groundwork gh wrapper is installed at %s and is first on PATH\n' "$wrapper_path"
   elif [[ -z "$first_gh" ]]; then
     printf '  FAIL: Groundwork gh wrapper is installed at %s, but no gh is on PATH\n' "$wrapper_path"
-    printf '    fix: ensure %s is on PATH (check ~/.zprofile and ~/.zshrc)\n' "$wrapper_dir"
+    printf '    fix: ensure %s is on PATH (check ~/.zshenv, ~/.zprofile, and ~/.zshrc)\n' "$wrapper_dir"
   else
     printf '  FAIL: Groundwork gh wrapper at %s is shadowed by %s on PATH\n' "$wrapper_path" "$first_gh"
-    printf '    fix: put %s ahead of %s on PATH (check ~/.zprofile, ~/.zshrc, and mise shims)\n' \
+    printf '    fix: put %s ahead of %s on PATH (check ~/.zshenv, ~/.zprofile, ~/.zshrc, and mise shims)\n' \
       "$wrapper_dir" "$(dirname "$first_gh")"
+  fi
+  zsh_bin="$(type -P zsh 2>/dev/null || true)"
+  if [[ -z "$zsh_bin" ]]; then
+    printf '  ok: non-interactive zsh -c gh check skipped (zsh not found on PATH)\n'
+    return 0
+  fi
+  zsh_gh="$("$zsh_bin" -c 'command -v gh' 2>/dev/null || true)"
+  if [[ -n "$zsh_gh" && "$zsh_gh" -ef "$wrapper_path" ]]; then
+    printf '  ok: non-interactive zsh -c resolves gh to %s\n' "$wrapper_path"
+  elif [[ -z "$zsh_gh" ]]; then
+    printf '  FAIL: non-interactive zsh -c did not find gh on PATH (expected %s)\n' "$wrapper_path"
+    printf "    fix: run 'chezmoi apply' to guard ~/.zshenv so %s stays first on PATH in zsh -c\n" "$wrapper_dir"
+  else
+    printf '  FAIL: non-interactive zsh -c resolves gh to %s instead of %s\n' "$zsh_gh" "$wrapper_path"
+    printf "    fix: check ~/.zshenv (or run 'chezmoi apply') so %s stays ahead of %s in zsh -c\n" \
+      "$wrapper_dir" "$(dirname "$zsh_gh")"
   fi
 }
 

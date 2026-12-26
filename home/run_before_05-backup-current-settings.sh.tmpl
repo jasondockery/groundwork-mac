@@ -76,6 +76,7 @@ EOF
 while IFS= read -r path; do
   backup_file "$path"
 done <<EOF
+$HOME/.zshenv
 $HOME/.zshrc
 $HOME/.zprofile
 $HOME/.zsh_plugins.txt
