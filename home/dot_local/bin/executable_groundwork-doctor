@@ -1582,6 +1582,11 @@ gw_doctor_check_gh_wrapper() {
     printf "    fix: run 'chezmoi apply' or 'groundwork-update' to install it\n"
     return 0
   fi
+  if [[ -L "$wrapper_path" ]]; then
+    printf '  FAIL: %s is a symlink (core setup refuses to overwrite symlinks at the gh wrapper path)\n' "$wrapper_path"
+    printf "    fix: inspect or remove %s, then run 'chezmoi apply' or 'groundwork-update'\n" "$wrapper_path"
+    return 0
+  fi
   if [[ -d "$wrapper_path" ]] || ! gw_doctor_is_gh_wrapper "$wrapper_path"; then
     printf '  FAIL: %s exists and is not the Groundwork gh wrapper\n' "$wrapper_path"
     printf "    fix: inspect or move %s, then run 'chezmoi apply' or 'groundwork-update'\n" "$wrapper_path"
@@ -1607,7 +1612,7 @@ gw_doctor_check_gh_wrapper() {
 
 github_https_section() {
   heading "GitHub HTTPS credentials"
-  local check_script owned_file accounts_file code_dir
+  local check_script owned_file accounts_file code_dir wrapper_dir wrapper_path
   local root_args=()
   if ! check_script="$(gw_doctor_github_https_check_script)"; then
     warn "core/git-credential/check-github-https.sh is not available (is the core submodule checked out?); run groundwork-update."
@@ -1615,11 +1620,16 @@ github_https_section() {
   fi
   owned_file="${XDG_CONFIG_HOME:-$HOME/.config}/groundwork/github-https.gitconfig"
   accounts_file="${GROUNDWORK_GITHUB_HTTPS_ACCOUNTS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/groundwork/github-https-accounts.conf}"
+  wrapper_dir="${GROUNDWORK_GH_WRAPPER_DIR:-$HOME/.local/bin}"
+  wrapper_path="$wrapper_dir/gh"
   if [[ -f "$accounts_file" ]]; then
     note "local account overrides: $accounts_file"
   fi
   if [[ ! -f "$owned_file" ]]; then
     note "$owned_file is absent; owner-routed GitHub HTTPS credentials are not active (setup skips when gh is missing or a mapped account is logged out, so existing pushes continue via gh's active account)."
+    if [[ -e "$wrapper_path" || -L "$wrapper_path" ]]; then
+      gw_doctor_check_gh_wrapper
+    fi
     note "To activate: sign in to each mapped account with 'gh auth login --hostname github.com --git-protocol https', then run 'chezmoi apply' or 'groundwork-update'."
     return 0
   fi

@@ -389,6 +389,14 @@ class GitHubHttpsCredentialsTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("refusing to overwrite existing non-Groundwork file", res.stderr)
         self.assertEqual(self.gh_wrapper.read_text(), custom_body)
+        self.assertFalse(self.owned.exists())
+
+        # Doctor still reports the conflicting foreign ~/.local/bin/gh even before
+        # github-https.gitconfig exists.
+        doc_blocked = self.run_cmd("bash", str(DOCTOR), "--github-https")
+        self.assertEqual(doc_blocked.returncode, 0, doc_blocked.stdout + doc_blocked.stderr)
+        self.assertIn(f"FAIL: {self.gh_wrapper} exists and is not the Groundwork gh wrapper", doc_blocked.stdout)
+        self.assertIn("fix:", doc_blocked.stdout)
 
         # Install cleanly after removing the custom file, then test doctor failure modes.
         self.gh_wrapper.unlink()
@@ -410,7 +418,20 @@ class GitHubHttpsCredentialsTests(unittest.TestCase):
         self.assertIn(f"FAIL: Groundwork gh wrapper is not installed at {self.gh_wrapper}", doc_missing.stdout)
         self.assertIn("fix:", doc_missing.stdout)
 
+        # Symlink at ~/.local/bin/gh (even pointing to gh-owner-wrapper.sh) is rejected
+        # by both core setup and doctor.
+        self.gh_wrapper.symlink_to(CORE_CRED / "gh-owner-wrapper.sh")
+        res_sym = self.run_cmd("bash", str(INSTALL), "--core-dir", str(CORE_CRED))
+        self.assertEqual(res_sym.returncode, 0, res_sym.stdout + res_sym.stderr)
+        self.assertIn("refusing to overwrite existing non-Groundwork file", res_sym.stderr)
+        doc_sym = self.run_cmd("bash", str(DOCTOR), "--github-https")
+        self.assertEqual(doc_sym.returncode, 0, doc_sym.stdout + doc_sym.stderr)
+        self.assertIn(f"FAIL: {self.gh_wrapper} is a symlink", doc_sym.stdout)
+        self.assertIn("fix:", doc_sym.stdout)
+        self.assertNotIn("ok: Groundwork gh wrapper", doc_sym.stdout)
+
         # Non-Groundwork file at ~/.local/bin/gh while owned file exists.
+        self.gh_wrapper.unlink()
         self.gh_wrapper.write_text(custom_body)
         self.gh_wrapper.chmod(0o755)
         doc_foreign = self.run_cmd("bash", str(DOCTOR), "--github-https")
