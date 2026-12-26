@@ -213,7 +213,10 @@ dc_plan_simulator_runtimes() {
   DC_PLAN_TEXT="$count older runtime(s), $size: $names."
   DC_PLAN_COMMAND="xcrun simctl runtime delete IDENTIFIER, for each one listed"
   DC_PLAN_QUESTION="Delete $count older simulator runtime(s), $size: $names? The newest per platform stays, and Xcode can download others again."
-  DC_PLAN_KEY="$({ printf '%s\n' "$size"; LC_ALL=C sort "$dc_tidy_runtimes"; } | cksum)"
+  DC_PLAN_KEY="$({
+    printf '%s\n' "$size"
+    LC_ALL=C sort "$dc_tidy_runtimes"
+  } | cksum)"
 }
 
 dc_act_simulator_runtimes() {
