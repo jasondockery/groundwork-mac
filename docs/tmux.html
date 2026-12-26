@@ -478,7 +478,7 @@ windows:
       <p>This is the pair worth understanding, because together they let a tmux workspace come back after a reboot or fresh server start. They split the job in two:</p>
       <ul>
         <li><strong>tmux-resurrect</strong> is the <em>save/restore engine</em>. It writes a snapshot of every session, window, and pane — their exact layout, each pane's working directory, and the programs running in them — to a file on disk, and can rebuild it later. This setup also turns on <strong>pane-contents capture</strong>, so your scrollback comes back too.</li>
-        <li><strong>tmux-continuum</strong> <em>automates</em> resurrect: it saves a fresh snapshot every <strong>15 minutes</strong>. On a normal desktop profile this config sets <code>@continuum-restore 'on'</code>, so a new tmux server restores the last saved layout. The CI and agent container profile renders it <code>off</code>, because surprise restore is wrong for disposable automation. Either way, it restores the latest snapshot, not whatever happened to be on screen at the instant you killed tmux.</li>
+        <li><strong>tmux-continuum</strong> <em>automates</em> resurrect: it saves a fresh snapshot every <strong>15 minutes</strong>. On a normal desktop setup this config sets <code>@continuum-restore 'on'</code>, so a new tmux server restores the last saved layout. The CI and agent container setup renders it <code>off</code>, because surprise restore is wrong for disposable automation. Either way, it restores the latest snapshot, not whatever happened to be on screen at the instant you killed tmux.</li>
       </ul>
       <p>You can also drive resurrect by hand whenever you want a checkpoint or an immediate restore:</p>
       <table class="keytable">
@@ -491,7 +491,7 @@ windows:
       </div>
       <div class="callout warn">
         <span class="label">What kill-server does</span>
-        <p><code>tmux kill-server</code> really does end every live tmux session. It does <em>not</em> save first. If you want the current layout to be restorable, save a checkpoint with <span class="keys"><kbd>Ctrl</kbd><kbd>Space</kbd> <span class="then">then</span> <kbd>Ctrl</kbd><kbd>s</kbd></span> before killing the server. On a desktop profile, the next tmux start may restore the last saved snapshot because <code>@continuum-restore</code> is on; inside the CI and agent container profile it stays off and you restore manually. If there is no recent snapshot, you get a clean session. For a deliberate clean slate, detach or open a fresh Ghostty tab and run <code>tmux-fresh</code>.</p>
+        <p><code>tmux kill-server</code> really does end every live tmux session. It does <em>not</em> save first. If you want the current layout to be restorable, save a checkpoint with <span class="keys"><kbd>Ctrl</kbd><kbd>Space</kbd> <span class="then">then</span> <kbd>Ctrl</kbd><kbd>s</kbd></span> before killing the server. On a desktop setup, the next tmux start may restore the last saved snapshot because <code>@continuum-restore</code> is on; inside the CI and agent container setup it stays off and you restore manually. If there is no recent snapshot, you get a clean session. For a deliberate clean slate, detach or open a fresh Ghostty tab and run <code>tmux-fresh</code>.</p>
       </div>
 
       <h3>Seamless Vim ⇄ tmux movement — vim-tmux-navigator</h3>
