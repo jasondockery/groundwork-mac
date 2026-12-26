@@ -1176,9 +1176,30 @@ exec "$@"
     def make_direct_pnpm(self, path, version, generation):
         store = self.stores / generation
         store.mkdir(exist_ok=True)
+        # Simulate real pnpm's built-in packageManager version switcher: when
+        # package.json pins a different version, refuse unless all six
+        # switcher-disabling env vars are set.
         self.script(path, f'''printf 'fallback-pnpm({version}) %s at %s network=%s prompt=%s MISE_OFFLINE=%s\\n' \\
   "$*" "$PWD" "${{COREPACK_ENABLE_NETWORK:-unset}}" "${{COREPACK_ENABLE_DOWNLOAD_PROMPT:-unset}}" \\
   "${{MISE_OFFLINE-unset}}" >>"$REVIEW_CALLS"
+if [[ -f package.json ]]; then
+  pinned="$(jq -r '.packageManager // empty | sub("^pnpm@"; "") | sub("\\\\+.*$"; "")' package.json)"
+  if [[ -n "$pinned" && "$pinned" != '{version}' ]]; then
+    if [[ "${{pnpm_config_pm_on_fail:-}}" != "ignore" \\
+      || "${{npm_config_pm_on_fail:-}}" != "ignore" \\
+      || "${{pnpm_config_manage_package_manager_versions:-}}" != "false" \\
+      || "${{npm_config_manage_package_manager_versions:-}}" != "false" \\
+      || "${{pnpm_config_package_manager_strict_version:-}}" != "false" \\
+      || "${{npm_config_package_manager_strict_version:-}}" != "false" ]]; then
+      echo "ERR_PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS: attempted to switch to pnpm@$pinned" >&2
+      exit 1
+    fi
+  fi
+fi
+if [[ -f .fallback-fails ]]; then
+  echo 'repo-specific fallback failure' >&2
+  exit 1
+fi
 store_base=""
 if [[ "${{1:-}}" == --store-dir ]]; then
   store_base="$2"
@@ -1200,7 +1221,8 @@ esac''')
 
     def test_corepack_miss_falls_back_to_compatible_mise_or_homebrew_pnpm(self):
         # (a1) Corepack offline cache miss for pnpm@12.30.1 falls back to an
-        # installed mise pnpm@11.4.0 sharing the v11 store ABI.
+        # installed mise pnpm@11.4.0 sharing the v11 store ABI (different
+        # version than pin, verifying pnpm's built-in switcher is disabled).
         repo = self.repository('sworps-uncached', offline=True, pin='12.30.1', generation='v11')
         (repo / 'pnpm-lock.yaml').write_text('lockfileVersion: 9\n')
         mise_pnpm = self.root / 'mise-installs/pnpm/11.4.0/bin/pnpm'
@@ -1254,6 +1276,116 @@ esac''')
         self.assertIn('Stores pruned: 1', result_ve.stdout)
         calls_ve = self.calls.read_text()
         self.assertIn('fallback-pnpm(12.30.1) --store-dir ' + str(self.stores) + ' store prune', calls_ve)
+
+    def test_direct_homebrew_prefix_binary_and_mise_backend_names_fall_back(self):
+        # Direct binary under $(brew --prefix)/bin/pnpm (e.g. npm-global or
+        # linked Homebrew 12.27.0) ahead of Corepack on PATH for a repo pinning
+        # pnpm@12.30.1 routes through the ABI-checked fallback instead of
+        # failing as launcher drift.
+        repo = self.repository('sworps-brew-root', offline=False, pin='12.30.1', generation='v11')
+        brew_root = self.root / 'homebrew-root'
+        brew_bin = brew_root / 'bin/pnpm'
+        self.make_direct_pnpm(brew_bin, '12.27.0', 'v11')
+        # Simulate primary PATH resolving that direct binary (returning 12.27.0
+        # for a 12.30.1 pin).
+        (self.bin / 'pnpm').unlink()
+        (self.bin / 'pnpm').symlink_to(brew_bin)
+        # Allow primary probe to return 12.27.0 and v11 store without failing
+        # before fallback checks direct_pnpm_offline_env.
+        self.script(brew_bin, f'''printf 'brew-root-pnpm %s\\n' "$*" >>"$REVIEW_CALLS"
+store_base=""
+if [[ "${{1:-}}" == --store-dir ]]; then store_base="$2"; shift 2; fi
+case "$*" in
+--version) printf '12.27.0\\n' ;;
+'store path')
+  if [[ -n "$store_base" ]]; then printf '%s/v11\\n' "$store_base"
+  else printf '%s\\n' '{self.stores / "v11"}'
+  fi ;;
+'store prune'*)
+  [[ "${{pnpm_config_pm_on_fail:-}}" == "ignore" && "${{pnpm_config_manage_package_manager_versions:-}}" == "false" ]] || exit 9 ;;
+*) exit 64 ;;
+esac''')
+        self.script(self.bin / 'brew', f'''case "$*" in
+--cache) printf '%s\\n' "$HOME/cache" ;;
+--prefix) printf '%s\\n' '{brew_root}' ;;
+'--prefix pnpm') printf '%s/opt/pnpm\\n' '{brew_root}' ;;
+*) printf 'brew %s\\n' "$*" >>"$REVIEW_CALLS" ;;
+esac''')
+        result = self.run_cleanup('--yes')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(str(repo), result.stdout)
+        self.assertIn('offline fallback via homebrew', result.stdout)
+        self.assertIn('Stores pruned: 1', result.stdout)
+        self.assertIn('brew-root-pnpm --store-dir ' + str(self.stores) + ' store prune', self.calls.read_text())
+
+        # Backend-qualified mise ls entries (e.g. npm:pnpm) are also discovered.
+        self.records.write_text('')
+        self.calls.unlink(missing_ok=True)
+        (self.home / '.local/state/groundwork/pnpm-prune-last-success').unlink(missing_ok=True)
+        proxy = self.root / 'corepack/dist/pnpm.js'
+        (self.bin / 'pnpm').unlink()
+        (self.bin / 'pnpm').symlink_to(proxy)
+        self.repository('sworps-mise-backend', offline=True, pin='12.30.1', generation='v11')
+        mise_dir = self.root / 'mise-installs/npm-pnpm/12.28.0'
+        self.make_direct_pnpm(mise_dir / 'bin/pnpm', '12.28.0', 'v11')
+        self.script(self.bin / 'brew', '''case "$1" in
+--cache) printf '%s\\n' "$HOME/cache" ;;
+*) ;;
+esac''')
+        self.script(self.bin / 'mise', f'''case "$*" in
+'ls --installed pnpm') printf 'Tool      Version\\nnpm:pnpm  12.28.0\\n' ;;
+'where npm:pnpm@12.28.0') printf '%s\\n' '{mise_dir}' ;;
+*) exit 1 ;;
+esac''')
+        result_mise = self.run_cleanup('--yes')
+        self.assertEqual(result_mise.returncode, 0, result_mise.stdout + result_mise.stderr)
+        self.assertIn('offline fallback via mise', result_mise.stdout)
+        self.assertIn('Stores pruned: 1', result_mise.stdout)
+
+    def test_follower_after_failed_leader_fallback_still_resolves_its_own_fallback(self):
+        # Leader a-broken hits Corepack miss and fails fallback for a
+        # repo-specific reason; non-deduped follower b-clean (different
+        # lockfile, same Corepack key) must still run fallback and succeed.
+        broken = self.repository('a-broken', offline=True, pin='12.30.1', generation='v11')
+        (broken / 'pnpm-lock.yaml').write_text('lockfileVersion: 9\n# broken\n')
+        (broken / '.fallback-fails').touch()
+        clean = self.repository('b-clean', offline=True, pin='12.30.1', generation='v11')
+        (clean / 'pnpm-lock.yaml').write_text('lockfileVersion: 9\n# clean\n')
+        mise_pnpm = self.root / 'mise-installs/pnpm/11.4.0/bin/pnpm'
+        self.make_direct_pnpm(mise_pnpm, '11.4.0', 'v11')
+        self.script(self.bin / 'mise', f'''case "$*" in
+'which pnpm') printf '%s\\n' '{mise_pnpm}' ;;
+*) exit 1 ;;
+esac''')
+        result = self.run_cleanup()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Automatic candidates: 1', result.stdout)
+        self.assertIn(str(clean), result.stdout)
+        self.assertIn('offline fallback via mise', result.stdout)
+
+    def test_symlinked_mise_shim_and_corepack_wrapper_are_rejected_as_fallbacks(self):
+        self.repository('sworps-wrapper', offline=True, pin='12.30.1', generation='v11')
+        shim = self.root / 'mise/shims/pnpm'
+        self.script(shim, 'echo 12.30.1')
+        shim_link = self.root / 'alias/pnpm'
+        shim_link.parent.mkdir(parents=True, exist_ok=True)
+        shim_link.symlink_to(shim)
+        wrapper_prefix = self.root / 'homebrew-wrapper'
+        wrapper_bin = wrapper_prefix / 'bin/pnpm'
+        self.script(wrapper_bin, 'exec corepack pnpm "$@"')
+        self.script(self.bin / 'mise', f'''case "$*" in
+'which pnpm') printf '%s\\n' '{shim_link}' ;;
+*) exit 1 ;;
+esac''')
+        self.script(self.bin / 'brew', f'''case "$*" in
+--cache) printf '%s\\n' "$HOME/cache" ;;
+'--prefix pnpm') printf '%s\\n' '{wrapper_prefix}' ;;
+*) ;;
+esac''')
+        result = self.run_cleanup('--yes')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('no exact pinned repository selected a trusted automatic store', result.stdout)
+        self.assertNotIn(' store prune', self.calls.read_text())
 
     def test_incompatible_installed_pnpm_major_or_store_abi_refuses_safely(self):
         # (b) Pinned pnpm@12.30.1 (v11 ABI) with only incompatible installed

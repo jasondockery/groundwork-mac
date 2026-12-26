@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="$HOME/.local/bin:$PATH:/opt/homebrew/bin:/usr/local/bin"
 
 usage() {
   cat <<'EOF'
@@ -470,6 +470,20 @@ offline_probe_env=(env COREPACK_ENABLE_NETWORK=0 COREPACK_ENABLE_DOWNLOAD_PROMPT
   MISE_OFFLINE=1 MISE_AUTO_INSTALL=0 MISE_EXEC_AUTO_INSTALL=0
   MISE_NOT_FOUND_AUTO_INSTALL=0 MISE_TASK_RUN_AUTO_INSTALL=0)
 
+# Direct (non-Corepack) pnpm binaries ignore COREPACK_ENABLE_NETWORK=0 and
+# MISE_OFFLINE=1; without disabling pnpm's built-in packageManager version
+# switcher, a compatible fallback whose version differs from the repo pin can
+# fetch and spawn the pinned version over the network or fail on pmOnFail=error.
+direct_pnpm_offline_env=(
+  "${offline_probe_env[@]}"
+  pnpm_config_pm_on_fail=ignore
+  npm_config_pm_on_fail=ignore
+  pnpm_config_manage_package_manager_versions=false
+  npm_config_manage_package_manager_versions=false
+  pnpm_config_package_manager_strict_version=false
+  npm_config_package_manager_strict_version=false
+)
+
 pnpm_store_path_at() {
   cd "$1"
   exec "${offline_probe_env[@]}" pnpm store path
@@ -924,8 +938,10 @@ semver_gt() {
   ((10#$a3 > 10#$b3))
 }
 
-# Accept only a concrete installed pnpm binary (never a Corepack proxy or mise
-# shim, which would re-enter the offline path that already failed).
+# Accept only a concrete installed pnpm binary (never a Corepack proxy/wrapper
+# script or a mise shim, which would re-enter the offline path that already
+# failed). Compiled standalone pnpm binaries embed the string "corepack" in
+# their JS bundle, so content inspection applies only to text/script wrappers.
 is_direct_pnpm_binary() {
   local bin="$1" resolved
   [[ "$bin" == /* && -x "$bin" && ! -d "$bin" ]] || return 1
@@ -934,9 +950,22 @@ is_direct_pnpm_binary() {
     */mise/shims/pnpm) return 1 ;;
   esac
   resolved="$(resolve_links "$bin")" || return 1
+  [[ "$resolved" == /* && -f "$resolved" && -x "$resolved" ]] || return 1
+  ! has_terminal_control "$resolved" || return 1
   case "$resolved" in
-    */corepack/dist/pnpm.js) return 1 ;;
+    */mise/shims/pnpm | */corepack/dist/* | */corepack/*) return 1 ;;
   esac
+  if [[ -r "$resolved" ]]; then
+    if command -v file >/dev/null 2>&1; then
+      if file "$resolved" 2>/dev/null | grep -qiE 'text|script' \
+        && grep -qs corepack "$resolved" 2>/dev/null; then
+        return 1
+      fi
+    elif [[ "$(head -c 2 "$resolved" 2>/dev/null || true)" == "#!" ]] \
+      && grep -qs corepack "$resolved" 2>/dev/null; then
+      return 1
+    fi
+  fi
   return 0
 }
 
@@ -945,7 +974,7 @@ is_direct_pnpm_binary() {
 # Output lines: <source>\t<path>
 collect_fallback_pnpm_candidates() {
   local repo="$1"
-  local candidate mise_ver mise_where brew_prefix
+  local candidate mise_tool mise_ver mise_where brew_prefix brew_root_prefix
   local seen=$'\n' canonical_bin
 
   emit_fallback_candidate() {
@@ -959,6 +988,7 @@ collect_fallback_pnpm_candidates() {
     else
       canonical_bin="$bin"
     fi
+    ! has_terminal_control "$canonical_bin" || return 0
     case "$seen" in *$'\n'"$canonical_bin"$'\n'*) return 0 ;; esac
     seen="$seen$canonical_bin"$'\n'
     printf '%s\t%s\n' "$src" "$canonical_bin"
@@ -969,9 +999,9 @@ collect_fallback_pnpm_candidates() {
     [[ -z "$candidate" ]] || emit_fallback_candidate "mise" "$candidate"
     candidate="$(cd "$HOME" && "${offline_probe_env[@]}" mise which pnpm 2>/dev/null || true)"
     [[ -z "$candidate" ]] || emit_fallback_candidate "mise" "$candidate"
-    while IFS= read -r mise_ver; do
-      [[ -n "$mise_ver" ]] || continue
-      mise_where="$(cd "$HOME" && "${offline_probe_env[@]}" mise where "pnpm@$mise_ver" 2>/dev/null || true)"
+    while IFS=$'\t' read -r mise_tool mise_ver; do
+      [[ -n "$mise_tool" && -n "$mise_ver" ]] || continue
+      mise_where="$(cd "$HOME" && "${offline_probe_env[@]}" mise where "${mise_tool}@${mise_ver}" 2>/dev/null || true)"
       [[ "$mise_where" == /* ]] || continue
       if [[ -x "$mise_where/bin/pnpm" ]]; then
         emit_fallback_candidate "mise" "$mise_where/bin/pnpm"
@@ -979,7 +1009,7 @@ collect_fallback_pnpm_candidates() {
         emit_fallback_candidate "mise" "$mise_where/pnpm"
       fi
     done < <(cd "$HOME" && "${offline_probe_env[@]}" mise ls --installed pnpm 2>/dev/null \
-      | awk '$1 == "pnpm" && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ { print $2 }' \
+      | awk '($1 == "pnpm" || $1 ~ /[:\/]pnpm$/) && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ { printf "%s\t%s\n", $1, $2 }' \
       | LC_ALL=C sort -u)
   fi
 
@@ -988,13 +1018,17 @@ collect_fallback_pnpm_candidates() {
     if [[ "$brew_prefix" == /* && -x "$brew_prefix/bin/pnpm" ]]; then
       emit_fallback_candidate "homebrew" "$brew_prefix/bin/pnpm"
     fi
+    brew_root_prefix="$(cd "$HOME" && brew --prefix 2>/dev/null || true)"
+    if [[ "$brew_root_prefix" == /* && -x "$brew_root_prefix/bin/pnpm" ]]; then
+      emit_fallback_candidate "homebrew" "$brew_root_prefix/bin/pnpm"
+    fi
   fi
 }
 
-# When the primary offline probe hit uncached or version-error, try installed
-# mise or Homebrew pnpm binaries offline and accept one only when its store ABI
-# matches both the pinned version's expected ABI and the resolved store
-# generation. Never downloads or installs any tool.
+# When the primary offline probe hit uncached, version-error, or direct-binary
+# launcher drift, try installed mise or Homebrew pnpm binaries offline and
+# accept one only when its store ABI matches both the pinned version's expected
+# ABI and the resolved store generation. Never downloads or installs any tool.
 resolve_offline_fallback_pnpm() {
   local index="$1" repo="$2" expected_version="$3" primary_kind="$4" resolved_store="$5"
   local expected_abi resolved_canonical=""
@@ -1020,7 +1054,7 @@ resolve_offline_fallback_pnpm() {
     : >"$probe_out"
     : >"$probe_err"
     status=0
-    (cd "$repo" && exec "${offline_probe_env[@]}" "$bin" --version) >"$probe_out" 2>"$probe_err" || status=$?
+    (cd "$repo" && exec "${direct_pnpm_offline_env[@]}" "$bin" --version) >"$probe_out" 2>"$probe_err" || status=$?
     record_pnpm_probe_error "$repo" "fallback version ($source)" "$probe_err"
     exit_if_terminal_status "$status"
     [[ "$status" -eq 0 ]] || continue
@@ -1038,7 +1072,7 @@ resolve_offline_fallback_pnpm() {
     : >"$probe_out"
     : >"$probe_err"
     status=0
-    (cd "$repo" && exec "${offline_probe_env[@]}" "$bin" store path) >"$probe_out" 2>"$probe_err" || status=$?
+    (cd "$repo" && exec "${direct_pnpm_offline_env[@]}" "$bin" store path) >"$probe_out" 2>"$probe_err" || status=$?
     record_pnpm_probe_error "$repo" "fallback store path ($source)" "$probe_err"
     exit_if_terminal_status "$status"
     [[ "$status" -eq 0 ]] || continue
@@ -1087,7 +1121,7 @@ resolve_offline_fallback_pnpm() {
       "$best_store" "$best_version" "$(date +%s)" "$best_bin" "$best_source" >"$outcome"
     return 0
   fi
-  if [[ -n "$incompatible_summary" ]]; then
+  if [[ -n "$incompatible_summary" && "$primary_kind" != "launcher-drift" ]]; then
     printf 'fallback-incompatible\t%s\t%s\t%s\n' \
       "$primary_kind" "$expected_abi" "$incompatible_summary" >"$outcome"
     return 0
@@ -1099,7 +1133,7 @@ resolve_offline_fallback_pnpm() {
 # Interpretation is per record, so records sharing a store context can share
 # this observation without sharing its conclusions.
 observe_store_selection() {
-  local index="$1" repo="$2" package_manager="$3" expected_version store version output diagnostic status=0
+  local index="$1" repo="$2" package_manager="$3" expected_version store version output diagnostic status=0 primary_bin
   local probe_errors="$discovery_work/$index.errors"
   local outcome="$discovery_work/$index.outcome"
   output="$discovery_work/$index.output"
@@ -1146,6 +1180,14 @@ observe_store_selection() {
   if [[ -z "$version" ]] || has_terminal_control "$version"; then
     printf 'bad-version\n' >"$outcome"
     return 0
+  fi
+  if [[ "$version" != "$expected_version" ]]; then
+    primary_bin="$(command -v pnpm 2>/dev/null || true)"
+    if [[ -n "$primary_bin" ]] && is_direct_pnpm_binary "$primary_bin"; then
+      if resolve_offline_fallback_pnpm "$index" "$repo" "$expected_version" "launcher-drift" "$store"; then
+        return 0
+      fi
+    fi
   fi
   printf 'ok\t%s\t%s\t%s\n' "$store" "$version" "$(date +%s)" >"$outcome"
 }
@@ -1419,6 +1461,25 @@ discovery_pool_drain() {
   done
 }
 
+# Reuse a same-run Corepack cache miss without re-probing Corepack, while still
+# allowing repository-specific offline fallback binaries to resolve this record.
+probe_miss_follower() {
+  local index="$1" repo="$2" package_manager="$3" expected_version
+  local probe_errors="$discovery_work/$index.errors"
+  expected_version="${package_manager#pnpm@}"
+  expected_version="${expected_version%%+*}"
+  if resolve_offline_fallback_pnpm "$index" "$repo" "$expected_version" "uncached" ""; then
+    interpret_store_outcome "$index" "$repo" "$package_manager" "$index"
+    : >"$discovery_work/$index.done"
+    return 0
+  fi
+  printf '%s\t%s\n' "$repo" "$package_manager is uncached in this Corepack context (same-run observation); cleanup is intentionally offline, not a connectivity test; no store was touched" \
+    >>"$discovery_work/$index.review"
+  printf 'uncached\n' >"$discovery_work/$index.outcome"
+  : >"$discovery_work/$index.reused"
+  : >"$discovery_work/$index.done"
+}
+
 # Leaders finish first so a follower can reuse only an observed miss; every
 # other follower still probes its own repository. Cached and shared records
 # are applied last, once every observation they reuse exists.
@@ -1433,12 +1494,7 @@ queue_store_probes() {
   while IFS=$'\t' read -r index repo package_manager leader; do
     [[ "$discovery_pool_failed" -eq 0 ]] || return 0
     if [[ -e "$discovery_work/$leader.miss" ]]; then
-      printf '%s\t%s\n' "$repo" "$package_manager is uncached in this Corepack context (same-run observation); cleanup is intentionally offline, not a connectivity test; no store was touched" \
-        >>"$discovery_work/$index.review"
-      printf 'uncached\n' >"$discovery_work/$index.outcome"
-      : >"$discovery_work/$index.reused"
-      : >"$discovery_work/$index.done"
-      discovery_pool_done=$((discovery_pool_done + 1))
+      discovery_pool_start probe_miss_follower "$index" "$repo" "$package_manager"
       continue
     fi
     IFS= read -r key <"$discovery_work/$index.key" || key=''
@@ -2185,22 +2241,24 @@ fi
 prune_pnpm_store() {
   local directory="$1" expected_store="$2" expected_version="$3" store_base="$4" pnpm_bin="${5:-pnpm}"
   local actual_store actual_version runner="pnpm"
+  local prune_env=("${offline_probe_env[@]}")
   if [[ "$pnpm_bin" != "pnpm" ]]; then
     if ! is_direct_pnpm_binary "$pnpm_bin"; then
       echo "groundwork-cleanup: fallback pnpm binary is no longer valid before prune: $pnpm_bin" >&2
       return 1
     fi
     runner="$pnpm_bin"
+    prune_env=("${direct_pnpm_offline_env[@]}")
   fi
   cd "$directory"
-  actual_store="$("${offline_probe_env[@]}" "$runner" --store-dir "$store_base" store path 2>/dev/null)" || return 1
+  actual_store="$("${prune_env[@]}" "$runner" --store-dir "$store_base" store path 2>/dev/null)" || return 1
   actual_store="$(canonical_dir "$actual_store" || printf '%s' "$actual_store")"
-  actual_version="$("${offline_probe_env[@]}" "$runner" --version 2>/dev/null)" || return 1
+  actual_version="$("${prune_env[@]}" "$runner" --version 2>/dev/null)" || return 1
   if [[ "$actual_store" != "$expected_store" || "$actual_version" != "$expected_version" ]]; then
     echo "groundwork-cleanup: pnpm selection changed before prune (expected $expected_version at $expected_store; found $actual_version at $actual_store)." >&2
     return 1
   fi
-  exec "${offline_probe_env[@]}" "$runner" --store-dir "$store_base" store prune
+  exec "${prune_env[@]}" "$runner" --store-dir "$store_base" store prune
 }
 
 echo
