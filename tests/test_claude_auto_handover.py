@@ -348,6 +348,24 @@ class AutoHandoverTests(Sandbox):
         self.assertFalse(os.path.lexists(native))
         self.assertFalse(failed.exists())
 
+    def test_failed_login_with_unsafe_state_parent_still_reports_undone(self):
+        native = self.install("2.4.1", native=True)
+        link = os.readlink(native)
+        self.install("2.4.2")
+        real_state = self.root / "real-state"
+        real_state.mkdir()
+        redirected = self.root / "redirected-state"
+        redirected.symlink_to(real_state)
+        result = self.run_helper("auto", "homebrew", extra={
+            "LOGIN_SHELL_FAIL": "1",
+            "XDG_STATE_HOME": str(redirected),
+        })
+        self.assertEqual(result.returncode, 76, result.stdout + result.stderr)
+        self.assertIn("Could not record the failed attempt", result.stdout)
+        self.assertIn("the handover was undone", result.stdout)
+        self.assertEqual(os.readlink(native), link)
+        self.assertEqual(list(self.backups.iterdir()), [])
+
     def record_failed(self, content):
         failed = self.root / "state/groundwork/claude-handover-failed"
         failed.parent.mkdir(parents=True, exist_ok=True)

@@ -260,7 +260,7 @@ gw_t3_claude_report() {
     real="$(gw_cli_resolve "$resolved" || true)"
     printf 'T3 Code: Claude instance %s would run %s%s.\n' "$id" "$resolved" "${real:+ (resolves to $real)}"
     if [[ "$owner" == homebrew && ! -e "$native" && ! -L "$native" ]] \
-      && [[ "$resolved" == "$native" || "$real" == "$HOME/.local/share/claude/versions/"* ]]; then
+      && [[ "$real" == "$HOME/.local/share/claude/versions/"* ]]; then
       printf 'T3 Code warning: that is the native copy, after the handover to Homebrew. Clear Binary path or set it to %s (%s).\n' "$homebrew_claude" "$where"
     fi
   done <<<"$entries"
