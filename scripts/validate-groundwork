@@ -2325,12 +2325,15 @@ EOF
   # A cask whose declared .app bundle is missing has a broken Caskroom entry
   # and must be classified as review/broken-caskroom instead of entering
   # consent or current lanes, while casks with present .app bundles (including
-  # custom --appdir, subdirectory, or renamed targets), disabled/deprecated
-  # casks, and non-app (pkg/font/CLI) casks keep their normal classification.
+  # custom --appdir, subdirectory, renamed, or subdirectory-source targets),
+  # disabled/deprecated casks, and non-app (pkg/font/CLI) casks keep their
+  # normal classification.
   mkdir -p \
     "$brew_output_fixture/apps-check/Present.app" \
     "$brew_output_fixture/apps-check/Utilities/UtilApp.app" \
-    "$brew_output_fixture/apps-check/Renamed.app" \
+    "$brew_output_fixture/apps-check/Bitcoin Core.app" \
+    "$brew_output_fixture/apps-check/Airfoil.app" \
+    "$brew_output_fixture/apps-check/Airfoil Satellite.app" \
     "$brew_output_fixture/user-apps-check/VLC.app"
   missing_app_dir="$(cd "$brew_output_fixture/apps-check" && pwd -P)"
   user_app_dir="$(cd "$brew_output_fixture/user-apps-check" && pwd -P)"
@@ -2343,8 +2346,9 @@ EOF
     {"token":"current-missing","installed":"2.0","version":"2.0","sha256":"sha","auto_updates":false,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Missing.app"]}]},
     {"token":"user-appdir","installed":"3.0.20","version":"3.0.21","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[{"app":["VLC.app"],"target":"$user_app_dir/VLC.app"}]},
     {"token":"user-appdir-missing","installed":"3.0.20","version":"3.0.21","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[{"app":["Absent.app"],"target":"$user_app_dir/Absent.app"}]},
-    {"token":"subdir-target","installed":"1.0","version":"1.1","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[{"app":["UtilApp.app"],"target":"/Applications/Utilities/UtilApp.app"}]},
-    {"token":"renamed-target","installed":"1.0","version":"1.0","sha256":"sha","auto_updates":false,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Source.app"],"target":"/Applications/Renamed.app"}]},
+    {"token":"subdir-target","installed":"1.0","version":"1.1","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[{"app":["UtilApp.app",{"target":"Utilities/UtilApp.app"}],"target":"/Applications/Utilities/UtilApp.app"}]},
+    {"token":"renamed-target","installed":"1.0","version":"1.0","sha256":"sha","auto_updates":false,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Bitcoin-Qt.app",{"target":"Bitcoin Core.app"}],"target":"/Applications/Bitcoin Core.app"}]},
+    {"token":"subdir-source","installed":"1.0","version":"1.1","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[{"app":["Airfoil/Airfoil Satellite.app"],"target":"/Applications/Airfoil Satellite.app"},{"app":["Airfoil/Airfoil.app"],"target":"/Applications/Airfoil.app"}]},
     {"token":"disabled-missing","installed":"1.0","version":"1.1","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":true,"artifacts":[{"app":["Disabled.app"]}]},
     {"token":"deprecated-missing","installed":"1.0","version":"1.0","sha256":"sha","auto_updates":false,"pinned":false,"outdated":false,"deprecated":true,"disabled":false,"artifacts":[{"app":["Deprecated.app"]}]},
     {"token":"pkg-only","installed":"1.0","version":"1.1","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[{"pkg":["Some.pkg"]}]},
@@ -2354,7 +2358,8 @@ EOF
 }
 EOF
   printf '%s\n' discord present-priv current-missing user-appdir user-appdir-missing \
-    subdir-target renamed-target disabled-missing deprecated-missing pkg-only font-only cli-only \
+    subdir-target renamed-target subdir-source disabled-missing deprecated-missing \
+    pkg-only font-only cli-only \
     >"$brew_output_fixture/missing-app-expected"
   gw_brew_classify_cask_metadata \
     "$brew_output_fixture/missing-app-meta.json" \
@@ -2372,18 +2377,21 @@ EOF
   grep -qx $'current-missing\treview\tbroken-caskroom\t2.0\t2.0\tMissing.app' \
     "$brew_output_fixture/missing-app.tsv" \
     || fail "a current cask missing its .app bundle was not classified as review/broken-caskroom"
-  grep -qx $'user-appdir\teligible\tordinary\t3.0.20\t3.0.21\tVLC.app' \
+  grep -qxF "$(printf 'user-appdir\teligible\tordinary\t3.0.20\t3.0.21\t%s/VLC.app' "$user_app_dir")" \
     "$brew_output_fixture/missing-app.tsv" \
     || fail "a cask installed outside /Applications via target was falsely flagged broken-caskroom"
-  grep -qx $'user-appdir-missing\treview\tbroken-caskroom\t3.0.20\t3.0.21\tAbsent.app' \
+  grep -qxF "$(printf 'user-appdir-missing\treview\tbroken-caskroom\t3.0.20\t3.0.21\t%s/Absent.app' "$user_app_dir")" \
     "$brew_output_fixture/missing-app.tsv" \
     || fail "a cask missing its custom-appdir target bundle was not classified as review/broken-caskroom"
-  grep -qx $'subdir-target\teligible\tordinary\t1.0\t1.1\tUtilApp.app' \
+  grep -qx $'subdir-target\teligible\tordinary\t1.0\t1.1\t/Applications/Utilities/UtilApp.app' \
     "$brew_output_fixture/missing-app.tsv" \
     || fail "a cask installed in a subdirectory target was falsely flagged broken-caskroom"
-  grep -qx $'renamed-target\tcurrent\tordinary\t1.0\t1.0\tSource.app' \
+  grep -qx $'renamed-target\tcurrent\tordinary\t1.0\t1.0\t/Applications/Bitcoin Core.app' \
     "$brew_output_fixture/missing-app.tsv" \
     || fail "a cask with a renamed target bundle was falsely flagged broken-caskroom"
+  grep -qx $'subdir-source\teligible\tordinary\t1.0\t1.1\t/Applications/Airfoil Satellite.app|/Applications/Airfoil.app' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a cask with subdirectory-source app artifacts failed classification"
   grep -qx $'disabled-missing\tdisabled\tdisabled\t1.0\t1.1\tDisabled.app' \
     "$brew_output_fixture/missing-app.tsv" \
     || fail "a disabled cask missing its .app bundle was overwritten with broken-caskroom"
@@ -2409,6 +2417,50 @@ EOF
     "$brew_output_fixture/bad-target.tsv" \
     "$missing_app_dir" >/dev/null 2>&1; then
     fail "an unsafe app target path with traversal was accepted"
+  fi
+  jq '.casks[3].artifacts = [{"app":[],"target":"/Applications/VLC.app"}]' \
+    "$brew_output_fixture/missing-app-meta.json" \
+    >"$brew_output_fixture/empty-app-meta.json"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/empty-app-meta.json" \
+    "$brew_output_fixture/missing-app-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/empty-app.tsv" \
+    "$missing_app_dir" >/dev/null 2>&1; then
+    fail "an empty artifacts.app array was accepted"
+  fi
+  jq '.casks[3].artifacts = [{"app":null,"target":"/Applications/VLC.app"}]' \
+    "$brew_output_fixture/missing-app-meta.json" \
+    >"$brew_output_fixture/null-app-meta.json"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/null-app-meta.json" \
+    "$brew_output_fixture/missing-app-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/null-app.tsv" \
+    "$missing_app_dir" >/dev/null 2>&1; then
+    fail "a non-array artifacts.app value was accepted"
+  fi
+  jq '.casks[3].artifacts = [{"app":["VLC.app"],"target":"/Applications/VLC.app\n"}]' \
+    "$brew_output_fixture/missing-app-meta.json" \
+    >"$brew_output_fixture/newline-target-meta.json"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/newline-target-meta.json" \
+    "$brew_output_fixture/missing-app-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/newline-target.tsv" \
+    "$missing_app_dir" >/dev/null 2>&1; then
+    fail "an app target path with a trailing newline was accepted"
+  fi
+  jq '.casks[3].artifacts = [{"app":["../Escape.app"]}]' \
+    "$brew_output_fixture/missing-app-meta.json" \
+    >"$brew_output_fixture/traversal-source-meta.json"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/traversal-source-meta.json" \
+    "$brew_output_fixture/missing-app-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/traversal-source.tsv" \
+    "$missing_app_dir" >/dev/null 2>&1; then
+    fail "an app source path with traversal was accepted"
   fi
   if gw_brew_classify_cask_metadata \
     "$brew_output_fixture/missing-app-meta.json" \
@@ -3607,6 +3659,9 @@ case "${1:-}" in
           ;;
         discord)
           printf '%s' '{"token":"discord","installed":"0.0.422","version":"0.0.429","sha256":"fixture-sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Discord.app"]},{"uninstall":[{"launchctl":["com.hnc.Discord"],"delete":["/Library/PrivilegedHelperTools/com.hnc.Discord"]}]}]}'
+          ;;
+        vlc)
+          printf '{"token":"vlc","installed":"3.0.20","version":"3.0.21","sha256":"fixture-sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[{"app":["VLC.app"],"target":"%s"}]}' "${BREW_VLC_TARGET:-/Applications/VLC.app}"
           ;;
         chatgpt)
           printf '%s' '{"token":"chatgpt","installed":"1.0.0","version":"1.1.0","sha256":"fixture-sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["ChatGPT.app"]},{"uninstall":[{"quit":["com.openai.codex"]}]}]}'
@@ -5234,6 +5289,34 @@ EOF
   grep -qF 'SUCCESS · 1 DEFERRED-RUNNING' \
     "$update_all_fixture/darwin-running-cask" \
     || fail "running-app deferral was conflated with updater failure"
+
+  # --no-app-quit must also defer a running app installed outside /Applications
+  # via artifacts[].target while unrelated casks still upgrade.
+  user_target_apps="$update_all_fixture/UserTargetApps"
+  mkdir -p "$user_target_apps/VLC.app"
+  user_target_apps="$(cd "$user_target_apps" && pwd -P)"
+  rm -f "$update_all_stamp"
+  : >"$update_all_log"
+  HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
+    NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    BREW_VLC_TARGET="$user_target_apps/VLC.app" \
+    BREW_CASKS='ghostty vlc' \
+    BREW_RUNNING_COMMANDS="$user_target_apps/VLC.app/Contents/MacOS/VLC --fixture" \
+    FAKE_PLATFORM=darwin "$update_all_fixture/darwin-runner" --no-app-quit \
+    >"$update_all_fixture/darwin-running-cask-target" 2>&1 \
+    || fail "deferring a running app installed outside /Applications failed"
+  grep -qxF \
+    'brew upgrade --cask --require-sha --no-quit ghostty auto=1 casks=unset hb-color=unset' \
+    "$update_all_log" \
+    || fail "deferring a custom-target running app blocked an unrelated cask"
+  assert_not_contains '^brew upgrade .*vlc' "$update_all_log" \
+    "a running app installed outside /Applications entered --no-app-quit brew upgrade"
+  grep -qF 'Groundwork deferred-running: vlc is open and was not upgraded.' \
+    "$update_all_fixture/darwin-running-cask-target" \
+    || fail "a running app installed outside /Applications was not reported as deferred"
+  grep -qF 'SUCCESS · 1 DEFERRED-RUNNING' \
+    "$update_all_fixture/darwin-running-cask-target" \
+    || fail "custom-target running-app deferral was not summarized as deferred-running"
 
   # Privileged replacement metadata is only relevant when an update is due.
   # Current AppCleaner, Karabiner, and Zoom equivalents must be quiet/current.

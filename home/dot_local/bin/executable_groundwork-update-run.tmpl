@@ -1001,7 +1001,7 @@ EOF
     ps -axo command= >"$cask_process_snapshot" || cask_process_snapshot_status=$?
   fi
   defer_running_casks() {
-    local selected_file="$1" ready_file="$2" token app_name app_prefix
+    local selected_file="$1" ready_file="$2" token app_name resolved_app_path app_prefix
     local matching_rows cask_is_running
     local cask_app_names=()
     : >"$ready_file"
@@ -1028,11 +1028,23 @@ EOF
       cask_is_running=0
       IFS='|' read -r -a cask_app_names <<<"$matching_rows"
       for app_name in "${cask_app_names[@]}"; do
-        if [[ ! "$app_name" =~ ^[^/|[:cntrl:]]+[.]app$ ]]; then
+        if [[ "$app_name" == *'|'* || "$app_name" == *[[:cntrl:]]* \
+          || "$app_name" == *//* || "$app_name" == */../* \
+          || "$app_name" == ../* || "$app_name" == */.. || "$app_name" == ".." \
+          || ! "$app_name" =~ ^/?[^/]+(/[^/]+)*[.]app$ ]]; then
           echo "Groundwork: Homebrew returned an unsafe app bundle name for $token; it was not upgraded." >&2
           return 1
         fi
-        app_prefix="$applications_dir/$app_name/Contents/MacOS/"
+        if [[ "$app_name" == /* ]]; then
+          if [[ "$applications_dir" != "/Applications" && "$app_name" == /Applications/* ]]; then
+            resolved_app_path="$applications_dir/${app_name#/Applications/}"
+          else
+            resolved_app_path="$app_name"
+          fi
+        else
+          resolved_app_path="$applications_dir/$app_name"
+        fi
+        app_prefix="$resolved_app_path/Contents/MacOS/"
         if awk -v prefix="$app_prefix" '
             { command=$0; sub(/^[[:space:]]+/, "", command) }
             index(command, prefix) == 1 { found=1 }
