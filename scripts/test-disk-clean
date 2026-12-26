@@ -604,8 +604,10 @@ class DiskCleanTests(unittest.TestCase):
             # The command itself and its catalog row.
             "home/dot_local/bin/executable_groundwork-disk-clean",
             "home/dot_local/share/groundwork/commands.tsv",
-            # largest prints advice that names the command; it never runs it.
+            # These print advice that names the command; they never run it.
             "home/dot_local/bin/executable_largest",
+            "home/dot_local/bin/executable_groundwork-disk-tidy.tmpl",
+            "home/dot_local/share/groundwork/lib/disk-tidy-steps.sh",
         }
         offenders = []
         for path in sorted((ROOT / "home").rglob("*")):
@@ -617,10 +619,14 @@ class DiskCleanTests(unittest.TestCase):
             if "groundwork-disk-clean" in path.read_text(errors="replace"):
                 offenders.append(relative)
         self.assertEqual(offenders, [])
-        largest = (ROOT / "home/dot_local/bin/executable_largest").read_text()
-        for line in largest.splitlines():
-            if "groundwork-disk-clean" in line:
-                self.assertNotRegex(line.strip(), r"^(exec |\"?\$|groundwork-disk-clean\b)")
+        for advising in (
+            "home/dot_local/bin/executable_largest",
+            "home/dot_local/bin/executable_groundwork-disk-tidy.tmpl",
+            "home/dot_local/share/groundwork/lib/disk-tidy-steps.sh",
+        ):
+            for line in (ROOT / advising).read_text().splitlines():
+                if "groundwork-disk-clean" in line:
+                    self.assertNotRegex(line.strip(), r"^(exec |\"?\$|groundwork-disk-clean\b)", advising)
 
 
 if __name__ == "__main__":

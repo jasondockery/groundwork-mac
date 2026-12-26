@@ -2243,6 +2243,31 @@ if [[ "$mise_install_status" -ne 0 ]]; then
   mise_lane_status="$mise_lane_status · install incomplete (exit $mise_install_status)"
 fi
 
+# Docker and tool-cache maintenance stands down while test processes run, so a
+# test run never loses a store or cache it is using. The shared helper recognizes
+# them, through groundwork-disk-tidy. Sets test_run_stand_down_kind ("", "test-run",
+# or "test-run-unknown") and test_run_stand_down_reason. An update that has not
+# installed the command yet keeps its earlier behavior; a check that cannot answer
+# stands down, because it cannot rule a test run out.
+check_test_run_stand_down() {
+  local output="" status=0 tidy="$HOME/.local/bin/groundwork-disk-tidy"
+  test_run_stand_down_kind=""
+  test_run_stand_down_reason=""
+  [[ -x "$tidy" ]] || return 0
+  output="$("$tidy" --test-runs 2>/dev/null)" || status=$?
+  case "$status" in
+    10) ;;
+    0)
+      test_run_stand_down_kind="test-run"
+      test_run_stand_down_reason="${output:-test processes are running}"
+      ;;
+    *)
+      test_run_stand_down_kind="test-run-unknown"
+      test_run_stand_down_reason="${output:-the test-run check could not answer}"
+      ;;
+  esac
+}
+
 # Supported package-manager cleanup is one stage with one receipt and durable
 # per-manager pending state. It runs after every required upgrade lane was
 # attempted. A failed mise lane does not suppress safe Homebrew, npm, or pnpm
@@ -2321,7 +2346,10 @@ elif [[ -x "$HOME/.local/bin/groundwork-cleanup" ]]; then
   cleanup_receipt="$runner_receipt_dir/package-maintenance.tsv"
   : >"$cleanup_receipt"
   exec 9>"$cleanup_receipt"
+  check_test_run_stand_down
   GROUNDWORK_CLEANUP_RECEIPT_FD=9 \
+    GROUNDWORK_CLEANUP_STAND_DOWN="$test_run_stand_down_reason" \
+    GROUNDWORK_CLEANUP_STAND_DOWN_KIND="$test_run_stand_down_kind" \
     "$HOME/.local/bin/groundwork-cleanup" --yes || maintenance_status=$?
   exec 9>&-
   cleanup_receipt_valid=1
@@ -2351,11 +2379,43 @@ elif [[ -x "$HOME/.local/bin/groundwork-cleanup" ]]; then
           receipt_npm_seen=1
         fi
         ;;
+      npm:skipped-test-run)
+        if [[ "$receipt_npm_seen" -eq 1 ]]; then
+          cleanup_receipt_valid=0
+        else
+          maintenance_npm="skipped · test processes running"
+          receipt_npm_seen=1
+        fi
+        ;;
+      npm:skipped-test-run-unknown)
+        if [[ "$receipt_npm_seen" -eq 1 ]]; then
+          cleanup_receipt_valid=0
+        else
+          maintenance_npm="skipped · test-run check could not answer"
+          receipt_npm_seen=1
+        fi
+        ;;
       pnpm:completed | pnpm:not-due | pnpm:failed | pnpm:unknown)
         if [[ "$receipt_pnpm_seen" -eq 1 ]]; then
           cleanup_receipt_valid=0
         else
           maintenance_pnpm="$receipt_value"
+          receipt_pnpm_seen=1
+        fi
+        ;;
+      pnpm:skipped-test-run)
+        if [[ "$receipt_pnpm_seen" -eq 1 ]]; then
+          cleanup_receipt_valid=0
+        else
+          maintenance_pnpm="skipped · test processes running"
+          receipt_pnpm_seen=1
+        fi
+        ;;
+      pnpm:skipped-test-run-unknown)
+        if [[ "$receipt_pnpm_seen" -eq 1 ]]; then
+          cleanup_receipt_valid=0
+        else
+          maintenance_pnpm="skipped · test-run check could not answer"
           receipt_pnpm_seen=1
         fi
         ;;
@@ -2662,6 +2722,17 @@ elif [[ "$skip_maintenance" -eq 1 ]]; then
     docker_maintenance_status=1
     echo "Groundwork: earlier Docker scratch maintenance is still pending." >&2
   fi
+elif check_test_run_stand_down && [[ -n "$test_run_stand_down_reason" ]]; then
+  if [[ "$test_run_stand_down_kind" == "test-run-unknown" ]]; then
+    docker_maintenance_result="skipped-test-run-unknown"
+  else
+    docker_maintenance_result="skipped-test-run"
+  fi
+  echo "Docker scratch maintenance skipped because $test_run_stand_down_reason. The next run tries again."
+  if [[ -f "$docker_pending" ]]; then
+    docker_maintenance_status=1
+    echo "Groundwork: earlier Docker scratch maintenance is still pending." >&2
+  fi
 elif [[ -x "$HOME/.local/bin/groundwork-docker-tidy" ]]; then
   docker_pending_before=0
   [[ -f "$docker_pending" ]] && docker_pending_before=1
@@ -2795,6 +2866,11 @@ if [[ "$update_status" -ne 0 || "$maintenance_status" -ne 0 || "$docker_maintena
     PATH="${GROUNDWORK_PATH_SHADOW_PATH-$PATH}" \
       GROUNDWORK_CLAUDE_CODE_OWNER="${claude_code_owner:-homebrew}" \
       "$HOME/.local/bin/groundwork-path-shadow" --summary || true
+  fi
+  # A full disk is a common reason for a failed update, so the report still runs.
+  # It only reads, and it cannot change this run's result.
+  if [[ "$skip_maintenance" -eq 0 && -x "$HOME/.local/bin/groundwork-disk-tidy" ]]; then
+    "$HOME/.local/bin/groundwork-disk-tidy" --report-only || true
   fi
   cat >&2 <<'EOF'
 
@@ -3220,3 +3296,21 @@ if [[ -x "$HOME/.local/bin/groundwork-brave-browser" ]]; then
   "$HOME/.local/bin/groundwork-brave-browser" --notice
 fi
 {{- end }}
+
+# Disk cleanup runs last, once the update's result and receipts are final, so it
+# cannot change them. It takes the machine lock itself, only around its changes,
+# because its questions must not hold the lock. --skip-maintenance skips it.
+if [[ "$skip_maintenance" -eq 0 && -x "$HOME/.local/bin/groundwork-disk-tidy" ]]; then
+  groundwork_lock_release
+  unset GROUNDWORK_UPDATE_LOCK_HELD GROUNDWORK_UPDATE_LOCK_TOKEN
+  echo
+  disk_tidy_status=0
+  "$HOME/.local/bin/groundwork-disk-tidy" || disk_tidy_status=$?
+  case "$disk_tidy_status" in
+    0) ;;
+    129 | 130 | 143) exit "$disk_tidy_status" ;;
+    *)
+      echo "Groundwork: disk cleanup finished with a problem (exit $disk_tidy_status). The update's result above stands, and the next update-all tries again." >&2
+      ;;
+  esac
+fi

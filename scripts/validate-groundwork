@@ -1269,6 +1269,7 @@ scripts = [
     "tests/test_github_https_credentials.py",
     "tests/test_zshenv_guard.py",
     "tests/test_core_pin.py",
+    "tests/test_disk_tidy.py",
     "tests/test_ci_install_linux_tools.py",
     "tests/test_docker_build_affected.py",
     "tests/test_syncthing_obsidian.py",
@@ -4910,6 +4911,109 @@ EOF
     >"$update_all_fixture/docker-tidy-repaired" 2>&1 \
     || fail "ordinary update-all did not repair pending Docker scratch maintenance"
   test ! -e "$docker_pending" || fail "successful Docker scratch maintenance left pending state"
+
+  # Disk cleanup is the last stage. It runs with the machine lock released so its
+  # questions never hold it, and its own failure cannot change the update's result.
+  cat >"$update_all_bin/groundwork-disk-tidy" <<'SH'
+#!/usr/bin/env bash
+printf 'disk-tidy %s lock=%s\n' "$*" "${GROUNDWORK_UPDATE_LOCK_HELD:-none}" >>"$GROUNDWORK_TEST_LOG"
+if [[ "${1:-}" == --test-runs ]]; then
+  [[ -n "${DISK_TIDY_TEST_RUNS:-}" ]] || exit "${DISK_TIDY_RUNS_STATUS:-10}"
+  printf '%s\n' "$DISK_TIDY_TEST_RUNS"
+  exit "${DISK_TIDY_RUNS_STATUS:-0}"
+fi
+echo "FAKE DISK TIDY"
+exit "${DISK_TIDY_STATUS:-0}"
+SH
+  chmod +x "$update_all_bin/groundwork-disk-tidy"
+  : >"$update_all_log"
+  HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
+    NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    NPM_STUB_LOG=1 DISK_TIDY_STATUS=1 "$update_all_fixture/rendered-runner" \
+    >"$update_all_fixture/disk-tidy-failed" 2>&1 \
+    || fail "a failed disk cleanup changed a successful update's result"
+  [[ "$(tail -n 1 "$update_all_log")" == 'disk-tidy  lock=none' ]] \
+    || fail "disk cleanup was not the last stage, or it ran under the machine lock"
+  grep -qxF 'disk-tidy --test-runs lock=1' "$update_all_log" \
+    || fail "update-all did not check for test processes before its maintenance"
+  grep -qE '^npm cache verify ' "$update_all_log" \
+    || fail "maintenance stood down with no test process running"
+  grep -qxF 'docker-tidy --automatic' "$update_all_log" \
+    || fail "Docker scratch maintenance stood down with no test process running"
+  grep -qF 'disk cleanup finished with a problem (exit 1)' "$update_all_fixture/disk-tidy-failed" \
+    || fail "a failed disk cleanup was not reported"
+  awk '/^Result$/ { seen = 1 } /^FAKE DISK TIDY$/ { exit !seen }' "$update_all_fixture/disk-tidy-failed" \
+    || fail "disk cleanup ran before the update's result was printed"
+
+  # Test processes running: npm, pnpm, and Docker scratch stand down and say why,
+  # Homebrew's own maintenance continues, and nothing is recorded as failed.
+  : >"$update_all_log"
+  HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
+    NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    NPM_STUB_LOG=1 DISK_TIDY_TEST_RUNS='test processes are running: vitest (pid 20)' \
+    "$update_all_fixture/rendered-runner" \
+    >"$update_all_fixture/disk-tidy-test-runs" 2>&1 \
+    || fail "standing down for test processes failed update-all"
+  assert_not_contains 'npm cache verify|pnpm store prune|docker-tidy' "$update_all_log" \
+    "maintenance ran while test processes were running"
+  grep -qxF 'brew cleanup --prune=all' "$update_all_log" \
+    || fail "Homebrew maintenance stood down for test processes"
+  grep -qF 'Skipped because test processes are running: vitest (pid 20)' "$update_all_fixture/disk-tidy-test-runs" \
+    || fail "npm and pnpm stood down without saying why"
+  grep -qF 'npm                     skipped · test processes running' "$update_all_fixture/disk-tidy-test-runs" \
+    || fail "the receipt did not name the npm stand-down"
+  grep -qF 'pnpm                    skipped · test processes running' "$update_all_fixture/disk-tidy-test-runs" \
+    || fail "the receipt did not name the pnpm stand-down"
+  grep -qF 'Docker scratch          skipped-test-run' "$update_all_fixture/disk-tidy-test-runs" \
+    || fail "the receipt did not name the Docker stand-down"
+
+  # A check that cannot answer cannot rule a test run out, and its receipt must
+  # not claim that test processes were seen running.
+  : >"$update_all_log"
+  HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
+    NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    NPM_STUB_LOG=1 DISK_TIDY_RUNS_STATUS=69 "$update_all_fixture/rendered-runner" \
+    >"$update_all_fixture/disk-tidy-no-answer" 2>&1 \
+    || fail "an unanswered test-run check failed update-all"
+  assert_not_contains 'npm cache verify|docker-tidy' "$update_all_log" \
+    "maintenance ran when the test-run check could not answer"
+  grep -qF 'the test-run check could not answer' "$update_all_fixture/disk-tidy-no-answer" \
+    || fail "the unanswered test-run check was not explained"
+  grep -qF 'npm                     skipped · test-run check could not answer' "$update_all_fixture/disk-tidy-no-answer" \
+    || fail "the receipt did not distinguish an unanswered npm test-run check"
+  grep -qF 'pnpm                    skipped · test-run check could not answer' "$update_all_fixture/disk-tidy-no-answer" \
+    || fail "the receipt did not distinguish an unanswered pnpm test-run check"
+  grep -qF 'Docker scratch          skipped-test-run-unknown' "$update_all_fixture/disk-tidy-no-answer" \
+    || fail "the receipt did not distinguish an unanswered Docker test-run check"
+  assert_not_contains 'skipped · test processes running|Docker scratch          skipped-test-run$' \
+    "$update_all_fixture/disk-tidy-no-answer" \
+    "an unanswered test-run check claimed test processes were running"
+
+  # A failed update still reports the disk, read-only, and keeps its failure.
+  : >"$update_all_log"
+  set +e
+  HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
+    NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    BREW_UPDATE_STATUS=1 "$update_all_fixture/rendered-runner" \
+    >"$update_all_fixture/disk-tidy-update-failed" 2>&1
+  update_all_status=$?
+  set -e
+  [[ "$update_all_status" -ne 0 ]] || fail "the disk report hid a failed update"
+  grep -qxF 'disk-tidy --report-only lock=1' "$update_all_log" \
+    || fail "a failed update did not print the disk report"
+  assert_not_contains 'disk-tidy  lock' "$update_all_log" \
+    "a failed update ran disk cleanup"
+
+  # The exceptional fast refresh skips all of it.
+  : >"$update_all_log"
+  HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
+    NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    "$update_all_fixture/rendered-runner" --skip-maintenance \
+    >"$update_all_fixture/disk-tidy-skip" 2>&1 \
+    || fail "--skip-maintenance failed with disk cleanup installed"
+  assert_not_contains 'disk-tidy' "$update_all_log" \
+    "--skip-maintenance ran disk cleanup"
+  rm -f "$update_all_bin/groundwork-disk-tidy"
 
   # Docker unavailability is not a cleanup result. With no older repair the
   # transaction records an honest skip and may still succeed; with older pending

@@ -441,6 +441,21 @@ class GitHubHttpsCredentialsTests(unittest.TestCase):
         self.assertIn(f"FAIL: {self.gh_wrapper} exists and is not the Groundwork gh wrapper", doc_foreign.stdout)
         self.assertIn("fix:", doc_foreign.stdout)
 
+        # Binary (non-UTF-8) file at ~/.local/bin/gh under a UTF-8 locale must not
+        # fail or emit "tr: Illegal byte sequence".
+        self.gh_wrapper.unlink()
+        self.gh_wrapper.write_bytes(b"\xcf\xfa\xed\xfe\x07\x00\x00\x01\x80\xffnot-utf8\n")
+        self.gh_wrapper.chmod(0o755)
+        doc_binary = self.run_cmd(
+            "bash",
+            str(DOCTOR),
+            "--github-https",
+            env={**self.env, "LC_ALL": "en_US.UTF-8", "LANG": "en_US.UTF-8"},
+        )
+        self.assertEqual(doc_binary.returncode, 0, doc_binary.stdout + doc_binary.stderr)
+        self.assertIn(f"FAIL: {self.gh_wrapper} exists and is not the Groundwork gh wrapper", doc_binary.stdout)
+        self.assertNotIn("Illegal byte sequence", doc_binary.stderr)
+
     def test_doctor_checks_non_interactive_zsh_c_gh_resolution(self) -> None:
         res = self.run_cmd("bash", str(INSTALL), "--core-dir", str(CORE_CRED))
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)

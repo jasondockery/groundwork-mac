@@ -22,7 +22,7 @@ Usage:
   update-all --config-only      synchronize and apply configuration only;
                                 normally invoked through groundwork-update
   update-all --skip-maintenance exceptional fast refresh; skip package-manager
-                                and Docker scratch maintenance
+                                and Docker scratch maintenance and disk cleanup
   update-all --no-app-quit      keep a running app open instead of letting
                                 Homebrew quit it for cask replacement, for
                                 this invocation only
@@ -41,9 +41,20 @@ without a terminal never starts it. On macOS, the final
 health check offers a verified Karabiner restart when the Core Service has an
 unusually large footprint or its version changed during the update. The prompt
 defaults to no; without a terminal it prints the manual command and never
-restarts. It never removes project caches, whole pnpm store generations,
-unlabeled or legacy tagged Docker images, daemon-wide Docker cache, volumes,
-Xcode data, or application/user data.
+restarts.
+
+It ends with groundwork-disk-tidy: a large npm cache, Docker build cache unused
+for over a week, unavailable simulators, and on Linux the apt cache when
+administrator permission is already active. Then it asks, in a terminal and
+showing sizes, before unused Docker images, older simulator runtimes, and the
+Trash, and it finishes with a disk report that warns under 15% free. That stage
+cannot change the update's result. While test processes run, Docker and
+tool-cache maintenance stands down and says why. groundwork-disk-tidy --dry-run
+shows what it would clear.
+
+It never touches project caches, whole pnpm store generations, Docker volumes,
+~/.t3, ~/.aws, ~/.ssh, ~/.config/gh, the contents of any repo checkout, or other
+application and user data.
 
 The final receipt separates current, updated, skipped, owner-review, warning,
 failed, and pending-repair outcomes. Exact known Homebrew no-change warnings
