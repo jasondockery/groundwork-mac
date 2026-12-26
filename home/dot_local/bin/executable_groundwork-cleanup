@@ -731,11 +731,13 @@ resolve_links() {
 # Everything pnpm consults when it chooses a store, plus the exact pin (in the
 # artifact key) and every lockfile from the record up to /: the user and npm
 # global config files, every file in the pnpm config directories, the repo's
-# writability, and the hashed environment. Records with the same key
-# resolve the same store and version, so one observation serves all.
+# writability, the highest and contiguous writable ancestors on the repo's
+# device, and the hashed environment. Records with the same key resolve the
+# same store and version, so one observation serves all.
 store_dedupe_key_at() {
   local repo="$1" artifact_key="$2" context_home="$3" config_home="$4" node="$5" context="$6" material="$7"
-  local environment_digest directory name device label prefix resolved node_prefix
+  local environment_digest directory name device dir_device label prefix resolved node_prefix
+  local highest_writable="" contiguous_writable="" contiguous=1
   device="$(path_device "$repo")" || return 1
   [[ "$device" =~ ^[0-9]+$ ]] || return 1
   environment_digest="$(sed -n 's/^environment //p' "$context")"
@@ -748,7 +750,7 @@ store_dedupe_key_at() {
   node_prefix="$(canonical_dir "$(dirname "$resolved")")" || return 1
   node_prefix="$(dirname "$node_prefix")"
   {
-    printf 'groundwork pnpm store context v3\n%s\ndevice %s\nenvironment %s\n' \
+    printf 'groundwork pnpm store context v4\n%s\ndevice %s\nenvironment %s\n' \
       "$artifact_key" "$device" "$environment_digest"
     if [[ -w "$repo" ]]; then
       printf 'writable 1\n'
@@ -757,6 +759,26 @@ store_dedupe_key_at() {
     fi
     directory="$repo"
     while :; do
+      if [[ "$directory" == "$repo" ]]; then
+        dir_device="$device"
+      else
+        dir_device="$(path_device "$directory")" || return 1
+        [[ "$dir_device" =~ ^[0-9]+$ ]] || return 1
+      fi
+      # pnpm 11 and 12 fall back to a writable ancestor on the repository's
+      # device when the repository cannot hard-link into the pnpm home. Track
+      # both the highest same-device writable ancestor and the contiguous
+      # writable chain from the record so sibling subtrees under an unwritable
+      # parent or volume root never collide, while worktrees sharing a writable
+      # ancestor still share one probe.
+      if [[ "$dir_device" == "$device" && -w "$directory" ]]; then
+        highest_writable="$directory"
+        if [[ "$contiguous" -eq 1 ]]; then
+          contiguous_writable="$directory"
+        fi
+      else
+        contiguous=0
+      fi
       # pnpm loads a default pnpmfile and installed config-dependency plugin
       # pnpmfiles from the lockfile or workspace directory; either refuses.
       [[ ! -e "$directory/.pnpmfile.cjs" && ! -L "$directory/.pnpmfile.cjs" ]] || return 1
@@ -784,6 +806,8 @@ store_dedupe_key_at() {
       [[ "$directory" != / ]] || break
       directory="$(dirname "$directory")"
     done
+    printf 'highest-writable-ancestor %s\ncontiguous-writable-ancestor %s\n' \
+      "$highest_writable" "$contiguous_writable"
     # The user config applies even when the record is outside HOME.
     fingerprint_input "$context_home/.npmrc" config "$context_home/.npmrc" || return 1
     # npm's global config lives under its prefix: an explicit one, else two
