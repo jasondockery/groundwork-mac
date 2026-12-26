@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.29@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
-FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV LANG=en_US.UTF-8
@@ -53,7 +53,10 @@ COPY --chown=$USER:$USER docker/chezmoi.headless.toml /home/$USER/.config/chezmo
 # The run_after hooks resolve GitHub releases; CI passes its token as a BuildKit
 # secret so the lookup is authenticated. The env exists only for this RUN and is
 # never written to the image config, history, or a layer.
-RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN chezmoi --source /opt/groundwork apply
+# Remove throwaway download caches (Homebrew bottles/casks, mise tarballs, apt
+# lists) in the same layer so `docker load` and the GHA cache do not serialize
+# gigabytes of already-extracted archives.
+RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN chezmoi --source /opt/groundwork apply && rm -rf "$HOME/.cache/Homebrew" "$HOME/.cache/mise" && sudo rm -rf /var/lib/apt/lists/*
 # The smoke entrypoint is not chezmoi source. Copy it after apply so a script
 # edit does not rebuild the apply layer.
 COPY --chown=$USER:$USER scripts/smoke-docker-image /opt/groundwork/scripts/smoke-docker-image

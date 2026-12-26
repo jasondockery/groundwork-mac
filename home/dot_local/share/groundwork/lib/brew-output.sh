@@ -589,6 +589,15 @@ gw_brew_child_stopped() {
   [[ "$state" == Z* ]]
 }
 
+# Whole-second `date +%s` stamps represent an instant anywhere in [S, S+1), so
+# an N-second bound has provably elapsed only once the clock reads MORE than
+# S + N. Same rule as bounded_seconds_elapsed in maintenance-runner.sh: never
+# compare with -ge / -lt, which can cut a 1-second grace to 0ms on a clock edge.
+gw_brew_seconds_elapsed() {
+  local since="$1" bound="$2" now="$3"
+  [[ "$now" -gt $((since + bound)) ]]
+}
+
 # Stop one direct child with bounded TERM-to-KILL escalation, then reap it.
 gw_brew_stop_child() {
   local pid="$1" parent="$2" grace="$3" poll="$4" stopped_at now
@@ -600,7 +609,7 @@ gw_brew_stop_child() {
   stopped_at="$(date +%s)"
   while ! gw_brew_child_stopped "$pid" "$parent"; do
     now="$(date +%s)"
-    [[ "$now" -lt $((stopped_at + grace)) ]] || break
+    ! gw_brew_seconds_elapsed "$stopped_at" "$grace" "$now" || break
     sleep "$poll"
   done
   if ! gw_brew_child_stopped "$pid" "$parent"; then
@@ -608,7 +617,7 @@ gw_brew_stop_child() {
     stopped_at="$(date +%s)"
     while ! gw_brew_child_stopped "$pid" "$parent"; do
       now="$(date +%s)"
-      [[ "$now" -lt $((stopped_at + grace)) ]] || break
+      ! gw_brew_seconds_elapsed "$stopped_at" "$grace" "$now" || break
       sleep "$poll"
     done
   fi
@@ -636,7 +645,7 @@ gw_brew_pid_stopped() {
     if [[ -n "$state" && "$state" == Z* ]]; then
       return 0
     fi
-    [[ "$(date +%s)" -lt $((stopped_at + grace)) ]] || return 1
+    ! gw_brew_seconds_elapsed "$stopped_at" "$grace" "$(date +%s)" || return 1
     sleep "$poll"
   done
 }
@@ -890,14 +899,14 @@ gw_brew_cancel_group() {
   kill -TERM "-$pgid" 2>/dev/null || true
   stopped_at="$(date +%s)"
   while gw_brew_group_alive "$pgid" \
-    && [[ "$(date +%s)" -lt $((stopped_at + grace)) ]]; do
+    && ! gw_brew_seconds_elapsed "$stopped_at" "$grace" "$(date +%s)"; do
     sleep "$poll"
   done
   gw_brew_group_alive "$pgid" || return 0
   kill -KILL "-$pgid" 2>/dev/null || true
   stopped_at="$(date +%s)"
   while gw_brew_group_alive "$pgid" \
-    && [[ "$(date +%s)" -lt $((stopped_at + grace)) ]]; do
+    && ! gw_brew_seconds_elapsed "$stopped_at" "$grace" "$(date +%s)"; do
     sleep "$poll"
   done
   if gw_brew_group_alive "$pgid"; then
@@ -1086,7 +1095,7 @@ gw_brew_watchdog() {
         >/dev/tty || true
       next_stall=$((now + stall))
     fi
-    if [[ "$now" -ge $((started + deadline)) ]]; then
+    if gw_brew_seconds_elapsed "$started" "$deadline" "$now"; then
       printf '\r\nGroundwork: %s exceeded its %ss hard deadline; cancelling it.\r\n' \
         "$label" "$deadline" >/dev/tty
       printf 'timed-out\n' >"$marker"

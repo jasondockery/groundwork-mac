@@ -22,6 +22,7 @@ Options:
   --always-on-apps  run only the always-on-app relaunch section
   --spotlight   run only the Spotlight exclusions section
   --rex         run only the Rex terminal multiplexer section
+  --syncthing   run only the Syncthing and groundwork-obsidian section
   --docker      run only the Docker section
   --storage     run the storage report (opt-in: du over large trees can be
                 slow, so the default run skips it)
@@ -88,6 +89,10 @@ Sections (all run by default):
   Rex           whether the rex CLI is on PATH, ~/.config/rex/init.lua exists,
                 Rex.app is present on desktop Macs, and a user Rex server
                 service is active on systemd Linux/WSL2 hosts.
+  Syncthing     whether Syncthing meets the version floor, the local service
+                is reachable on 127.0.0.1:8384, the saved Obsidian vault choice
+                passes path rules, .stignore has the required lines, and the
+                groundwork-obsidian folder state. Read-only.
   Docker        daemon reachability, engine hygiene (log rotation, image
                 store), disk usage, and leftovers: containers, dangling
                 images, volumes, and the labeled-ephemeral scratch images —
@@ -1590,6 +1595,20 @@ rex_section() {
   fi
 }
 
+syncthing_section() {
+  heading "Syncthing"
+  local helper
+  helper="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/executable_groundwork-syncthing-pair"
+  if [[ ! -x "$helper" ]]; then
+    helper="$HOME/.local/bin/groundwork-syncthing-pair"
+  fi
+  if [[ ! -x "$helper" ]]; then
+    note "groundwork-syncthing-pair is not installed; skipping Syncthing section."
+    return 0
+  fi
+  "$helper" status 2>&1 | sed 's/^/  /' || true
+}
+
 section=""
 
 while (($#)); do
@@ -1606,6 +1625,7 @@ while (($#)); do
     --always-on-apps) section="always-on-apps" ;;
     --spotlight) section="spotlight" ;;
     --rex) section="rex" ;;
+    --syncthing) section="syncthing" ;;
     --storage) section="storage" ;;
     -h | --help)
       usage
@@ -1639,6 +1659,7 @@ case "$section" in
     power_section
     spotlight_section
     rex_section
+    syncthing_section
     docker_section
     printf '\nRun groundwork-doctor --storage for the (slower) curated disk-usage report.\n'
     ;;
@@ -1653,6 +1674,7 @@ case "$section" in
   always-on-apps) always_on_apps_section ;;
   spotlight) spotlight_section ;;
   rex) rex_section ;;
+  syncthing) syncthing_section ;;
   docker) docker_section ;;
   storage) storage_section ;;
 esac

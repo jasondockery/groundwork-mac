@@ -14,6 +14,12 @@
 {{- $pwManager := "none" -}}
 {{- if hasKey . "password_manager" }}{{- $pwManager = .password_manager -}}{{- end -}}
 {{- $terminalMultiplexer := includeTemplate "terminal-multiplexer-selection" (dict "root" . "missing" "tmux") | trim -}}
+{{- $wsl := false -}}
+{{- if and (eq .chezmoi.os "linux") (hasKey .chezmoi "kernel") -}}
+{{- if contains "microsoft" (lower (toString (get .chezmoi.kernel "osrelease"))) -}}
+{{- $wsl = true -}}
+{{- end -}}
+{{- end -}}
 # Core
 brew "git"
 brew "gh"
@@ -101,6 +107,10 @@ brew "tailscale"
 {{- end }}
 {{ if eq .chezmoi.os "linux" -}}
 brew "tailscale"
+{{- end }}
+{{ if not $wsl -}}
+# Syncthing user service over Tailscale (skipped on WSL; Windows host runs Syncthing).
+brew "syncthing"
 {{- end }}
 
 {{ if and (eq .chezmoi.os "darwin") (not $headless) -}}

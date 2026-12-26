@@ -55,4 +55,7 @@ the accepted cost of never cutting a declared bound short. The shared runner's
 proves it with a scripted clock. The foreground Mac App Store authorization
 watchdog uses the same comparison. A `sudo -v` that has already exited 0 is
 not a timeout when the cancel scan loses that race.
-`scripts/test-mas-auth-deadline` proves both.
+`scripts/test-mas-auth-deadline` proves both. The attached Homebrew terminal
+supervisor (`home/dot_local/share/groundwork/lib/brew-output.sh`,
+`gw_brew_seconds_elapsed`) follows the same rule, and
+`scripts/test-brew-cancel-grace` proves it with a scripted clock.

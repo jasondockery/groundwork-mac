@@ -1,17 +1,63 @@
 #!/usr/bin/env python3
 """Exercise cleanup's offline selection policy through its real process boundary."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
 FIXTURE_PIN = '40.5.6'
+# Validator-owned direct runner matching install_fixture_policy_runner in
+# scripts/validate-groundwork. Policy-only tests use this to avoid paying real
+# process-group polling overhead; deadline, timing, and parallel-probe runtime
+# tests explicitly install the real maintenance-runner.sh.
+POLICY_RUNNER = """#!/usr/bin/env bash
+
+run_bounded_internal() {
+  local label="$1" seconds="$2" output="$3" status=0
+  shift 3
+  : "$seconds"
+  if [[ -n "$output" ]]; then
+    ("$@" </dev/null >"$output") || status=$?
+  else
+    ("$@" </dev/null) || status=$?
+  fi
+  return "$status"
+}
+
+run_bounded() {
+  local label="$1"
+  shift
+  echo "  Running: $label (fixture policy runner; Ctrl-C cancels)"
+  run_bounded_internal "$label" "${deadline:-1}" "" "$@"
+}
+
+run_bounded_capture() {
+  local label="$1" output="$2"
+  shift 2
+  run_bounded_internal "$label" "${observe_deadline:-1}" "$output" "$@"
+}
+
+exit_if_terminal_status() {
+  case "$1" in
+    125 | 129 | 130 | 143) exit "$1" ;;
+  esac
+}
+"""
+HEAVY_TESTS_FIRST = (
+    'test_large_worktree_inventory_finishes_within_the_deadline_with_bounded_parallel_probes',
+    'test_repeated_incomplete_discovery_resets_invalid_counters',
+    'test_repeated_incomplete_discovery_names_its_limits_and_escalates',
+    'test_each_store_selection_file_invalidates_the_cache',
+    'test_each_store_environment_input_invalidates_the_cache',
+)
 
 
 class OfflineTests(unittest.TestCase):
@@ -29,7 +75,9 @@ class OfflineTests(unittest.TestCase):
         self.stores.mkdir()
         lib = self.home / '.local/share/groundwork/lib'
         lib.mkdir(parents=True)
-        shutil.copy(REPO / 'home/dot_local/share/groundwork/lib/maintenance-runner.sh', lib)
+        self.maintenance_runner = lib / 'maintenance-runner.sh'
+        self.maintenance_runner.write_text(POLICY_RUNNER)
+        self.maintenance_runner.chmod(0o755)
         locklib = self.home / '.local/lib/groundwork'
         locklib.mkdir(parents=True)
         shutil.copy(REPO / 'home/dot_local/lib/groundwork/update-lock.sh', locklib)
@@ -80,6 +128,9 @@ esac''')
                         GROUNDWORK_MAINTENANCE_CANCEL_GRACE_SECONDS='1')
         for name in ('GROUNDWORK_UPDATE_LOCK_HELD', 'GROUNDWORK_UPDATE_LOCK_TOKEN', 'COREPACK_HOME'):
             self.env.pop(name, None)
+
+    def use_real_maintenance_runner(self):
+        shutil.copy(REPO / 'home/dot_local/share/groundwork/lib/maintenance-runner.sh', self.maintenance_runner)
 
     def script(self, path, body):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -448,10 +499,12 @@ if [[ -f "$path/.fixture-device" ]]; then cat "$path/.fixture-device"; exit 0; f
 for real in /usr/bin/stat /bin/stat; do [[ -x "$real" ]] && exec "$real" "$@"; done
 exit 1""")
         repos = self.worktrees(2)
+        (self.root / '.fixture-device').write_text('7\n')
         for repo in repos:
             (repo / '.fixture-device').write_text('7\n')
 
         def move():
+            (self.root / '.fixture-device').write_text('8\n')
             for repo in repos:
                 (repo / '.fixture-device').write_text('8\n')
         self.cache_cycle(move)
@@ -607,7 +660,111 @@ exit 1""")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('2 store probes for 2 pinned records; 0 shared in this run', result.stdout)
 
+    @unittest.skipIf(os.geteuid() == 0, 'root can write a read-only directory')
+    def test_ancestor_writability_on_non_home_volume_splits_subtrees_and_invalidates_cache(self):
+        # Simulate a non-home volume (device 42) whose root is unwritable, with
+        # two writable subtrees under it. pnpm 11/12 falls back to the highest
+        # writable ancestor on the repository's device when it cannot hard-link
+        # into the pnpm home, so each subtree resolves its own .pnpm-store.
+        self.script(self.bin / 'stat', """path="${!#}"
+if [[ -f "$path/.fixture-device" ]]; then cat "$path/.fixture-device"; exit 0; fi
+for real in /usr/bin/stat /bin/stat; do [[ -x "$real" ]] && exec "$real" "$@"; done
+exit 1""")
+        proxy = (self.bin / 'pnpm').resolve()
+        self.script(proxy, """printf 'pnpm %s at %s\\n' "$*" "$PWD" >>"$REVIEW_CALLS"
+if [[ "${1:-}" == --store-dir ]]; then shift 2; fi
+case "$*" in
+'store path')
+  dir="$PWD"
+  repo_dev="$(cat "$dir/.fixture-device")"
+  chosen=""
+  while :; do
+    if [[ -f "$dir/.fixture-device" && "$(cat "$dir/.fixture-device")" == "$repo_dev" && -w "$dir" ]]; then
+      chosen="$dir"
+    fi
+    [[ "$dir" != / ]] || break
+    dir="$(dirname "$dir")"
+  done
+  printf '%s/.pnpm-store/v40\\n' "$chosen"
+  ;;
+--version) jq -r '.packageManager | sub("^pnpm@"; "")' package.json ;;
+'store prune'*) ;;
+*) exit 64 ;;
+esac""")
+        volume = self.root / 'non-home-volume'
+        sub_a = volume / 'subtree-a'
+        sub_b = volume / 'subtree-b'
+        repo_a1 = sub_a / 'wt1'
+        repo_a2 = sub_a / 'wt2'
+        repo_b = sub_b / 'wt1'
+        for directory in (volume, sub_a, sub_b, repo_a1, repo_a2, repo_b):
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / '.fixture-device').write_text('42\n')
+        for store_root in (volume / '.pnpm-store', sub_a / '.pnpm-store', sub_b / '.pnpm-store'):
+            (store_root / 'v40').mkdir(parents=True, exist_ok=True)
+        with (self.home / '.config/groundwork/repos.conf').open('a') as config:
+            config.write(f'trusted_pnpm_store_root = {volume / ".pnpm-store"}\n')
+            config.write(f'trusted_pnpm_store_root = {sub_a / ".pnpm-store"}\n')
+            config.write(f'trusted_pnpm_store_root = {sub_b / ".pnpm-store"}\n')
+        for repo in (repo_a1, repo_a2, repo_b):
+            (repo / 'package.json').write_text(json.dumps({'packageManager': 'pnpm@' + FIXTURE_PIN}))
+            (repo / 'pnpm-lock.yaml').write_text('lockfileVersion: 9\n')
+            with self.records.open('a') as records:
+                records.write(str(repo) + '\tfixture\n')
+        volume.chmod(0o555)
+        self.addCleanup(volume.chmod, 0o755)
+
+        first = self.run_cleanup('--yes')
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        # wt1 and wt2 inside subtree-a share one probe; subtree-b gets its own.
+        self.assertIn('2 store probes for 3 pinned records; 1 shared in this run', first.stdout)
+        self.assertIn(str(sub_a / '.pnpm-store/v40'), first.stdout)
+        self.assertIn(str(sub_b / '.pnpm-store/v40'), first.stdout)
+        self.assertNotIn(str(volume / '.pnpm-store/v40'), first.stdout)
+
+        # Second run hits the cache for both subtrees while volume stays read-only.
+        self.calls.unlink(missing_ok=True)
+        cached = self.run_cleanup('--yes')
+        self.assertEqual(cached.returncode, 0, cached.stdout + cached.stderr)
+        self.assertIn('0 store probes for 3 pinned records; 1 shared in this run, 2 from the result cache',
+                      cached.stdout)
+
+        # Making the volume root writable changes the ancestor fallback for all
+        # three records, invalidating the cache and unifying their store context.
+        volume.chmod(0o755)
+        self.calls.unlink(missing_ok=True)
+        after = self.run_cleanup('--yes')
+        self.assertEqual(after.returncode, 0, after.stdout + after.stderr)
+        self.assertIn('1 store probes for 3 pinned records; 2 shared in this run, 0 from the result cache',
+                      after.stdout)
+        report = self.run_cleanup()
+        self.assertIn(str(volume / '.pnpm-store/v40'), report.stdout)
+        self.assertIn('Selectors: 3', report.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can write a read-only directory')
+    def test_unwritable_intermediate_ancestor_splits_sibling_subtrees(self):
+        ro_mid = self.root / 'ro-mid'
+        sub_a = ro_mid / 'sub-a'
+        sub_b = ro_mid / 'sub-b'
+        repo_a = sub_a / 'repo'
+        repo_b = sub_b / 'repo'
+        store = self.stores / 'v40'
+        store.mkdir(exist_ok=True)
+        for repo in (repo_a, repo_b):
+            repo.mkdir(parents=True)
+            (repo / 'package.json').write_text(json.dumps({'packageManager': 'pnpm@' + FIXTURE_PIN}))
+            (repo / 'pnpm-lock.yaml').write_text('lockfileVersion: 9\n')
+            (repo / '.npmrc').write_text('fixture-store=' + str(store) + '\n')
+            with self.records.open('a') as records:
+                records.write(str(repo) + '\tfixture\n')
+        ro_mid.chmod(0o555)
+        self.addCleanup(ro_mid.chmod, 0o755)
+        result = self.run_cleanup()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('2 store probes for 2 pinned records; 0 shared in this run', result.stdout)
+
     def test_cadence_is_read_once_so_a_mid_run_day_boundary_cannot_prune_cached_selections(self):
+        self.use_real_maintenance_runner()
         self.worktrees(2)
         result = self.run_cleanup('--yes')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -694,6 +851,7 @@ exec "$@"
         return self.home / '.local/state/groundwork/update-all-pending/pnpm'
 
     def test_discovery_timeout_warns_skips_pnpm_and_records_no_repair(self):
+        self.use_real_maintenance_runner()
         self.repository('first-ready')
         slow = self.repository('second-hangs')
         (slow / '.hang').touch()
@@ -717,6 +875,7 @@ exec "$@"
         self.assertFalse((state / 'pnpm-prune-last-success').exists())
 
     def test_incomplete_discovery_keeps_completed_notes_and_diagnostics(self):
+        self.use_real_maintenance_runner()
         broken = self.root / 'broken-json'
         broken.mkdir()
         (broken / 'package.json').write_text('{not json')
@@ -743,6 +902,7 @@ exec "$@"
         self.assertNotIn(' store prune', self.calls.read_text())
 
     def test_repeated_incomplete_discovery_names_its_limits_and_escalates(self):
+        self.use_real_maintenance_runner()
         slow = self.repository('hangs')
         (slow / '.hang').touch()
         self.env['GROUNDWORK_PNPM_DISCOVERY_DEADLINE_SECONDS'] = '1'
@@ -774,19 +934,29 @@ exec "$@"
         report = self.run_cleanup()
         self.assertNotIn('have not been cleaned', report.stdout, 'report mode must not count itself')
         self.assertEqual(counter.read_text(), '2\n')
-        for invalid in ('garbage\n', '08\n', '09\n', '0012\n', '1234567\n'):
-            with self.subTest(invalid=invalid):
-                counter.write_text(invalid)
-                result = self.run_cleanup('--yes')
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(counter.read_text(), '1\n')
         (slow / '.hang').unlink()
         result = self.run_cleanup('--yes')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('complete.', result.stdout)
         self.assertFalse(counter.exists())
 
+    def test_repeated_incomplete_discovery_resets_invalid_counters(self):
+        self.use_real_maintenance_runner()
+        slow = self.repository('hangs')
+        (slow / '.hang').touch()
+        self.env['GROUNDWORK_PNPM_DISCOVERY_DEADLINE_SECONDS'] = '1'
+        self.env['GROUNDWORK_PNPM_DISCOVERY_JOBS'] = '3'
+        counter = self.home / '.local/state/groundwork/pnpm-discovery-incomplete-runs'
+        counter.parent.mkdir(parents=True, exist_ok=True)
+        for invalid in ('garbage\n', '08\n', '09\n', '0012\n', '1234567\n'):
+            with self.subTest(invalid=invalid):
+                counter.write_text(invalid)
+                result = self.run_cleanup('--yes')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(counter.read_text(), '1\n')
+
     def test_discovery_timeout_reports_its_receipt_status(self):
+        self.use_real_maintenance_runner()
         slow = self.repository('hangs')
         (slow / '.hang').touch()
         self.env['GROUNDWORK_PNPM_DISCOVERY_DEADLINE_SECONDS'] = '1'
@@ -806,6 +976,7 @@ exec "$@"
         self.assertIn('pnpm\tdiscovery-incomplete\n', receipt.read_text())
 
     def test_discovery_timeout_keeps_a_real_pending_repair_failing(self):
+        self.use_real_maintenance_runner()
         self.pending().parent.mkdir(parents=True)
         self.pending().write_text('2026-10-01T00:00:00Z pnpm store maintenance failed (exit 3)\n')
         slow = self.repository('hangs')
@@ -818,6 +989,7 @@ exec "$@"
         self.assertNotIn(' store prune', self.calls.read_text())
 
     def test_discovery_only_reminder_from_earlier_releases_is_retired(self):
+        self.use_real_maintenance_runner()
         self.pending().parent.mkdir(parents=True)
         self.pending().write_text('2026-10-01T00:00:00Z exact repository discovery is unavailable; '
                                   'no pnpm store was touched\n')
@@ -838,6 +1010,7 @@ exec "$@"
         self.assertIn('pnpm store maintenance failed (exit 3)', self.pending().read_text())
 
     def test_large_worktree_inventory_finishes_within_the_deadline_with_bounded_parallel_probes(self):
+        self.use_real_maintenance_runner()
         # 25 repositories x 10 records (a main checkout plus nine linked
         # worktrees sharing its lockfile): exact pins, one uncached pin, npm
         # pins, records without package.json, and mostly no node_modules.
@@ -1000,38 +1173,67 @@ exec "$@"
         for path in seeded:
             self.assertTrue(path.exists(), f'symlinked logs dir entry removed: {path}')
 
-if __name__ == '__main__':
-    import concurrent.futures
-    import sys
+def _run_test_method(name):
+    result = unittest.TestResult()
+    OfflineTests(name).run(result)
+    return result
 
-    if len(sys.argv) > 1:
-        unittest.main()
+
+def _run_parallel():
+    names = unittest.defaultTestLoader.getTestCaseNames(OfflineTests)
+    priority = {name: index for index, name in enumerate(HEAVY_TESTS_FIRST)}
+    ordered = sorted(names, key=lambda name: (priority.get(name, len(priority)), name))
+    workers = min(4, max(1, os.cpu_count() or 1))
+    started = time.monotonic()
+    tests_run = 0
+    failures = []
+    errors = []
+    skipped = []
+    unexpected_successes = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_run_test_method, name) for name in ordered]
+        for future in as_completed(futures):
+            result = future.result()
+            tests_run += result.testsRun
+            failures.extend(result.failures)
+            errors.extend(result.errors)
+            skipped.extend(result.skipped)
+            unexpected_successes.extend(result.unexpectedSuccesses)
+            if result.errors:
+                sys.stderr.write('E')
+            elif result.failures:
+                sys.stderr.write('F')
+            elif result.skipped:
+                sys.stderr.write('s')
+            else:
+                sys.stderr.write('.')
+            sys.stderr.flush()
+    elapsed = time.monotonic() - started
+    sys.stderr.write('\n')
+    for label, items in (('ERROR', errors), ('FAIL', failures)):
+        for test, traceback_text in items:
+            sys.stderr.write(f'{"=" * 70}\n{label}: {test}\n{"-" * 70}\n{traceback_text}\n')
+    sys.stderr.write(f'{"-" * 70}\nRan {tests_run} tests in {elapsed:.3f}s\n\n')
+    if failures or errors or unexpected_successes:
+        parts = []
+        if failures:
+            parts.append(f'failures={len(failures)}')
+        if errors:
+            parts.append(f'errors={len(errors)}')
+        if unexpected_successes:
+            parts.append(f'unexpected successes={len(unexpected_successes)}')
+        if skipped:
+            parts.append(f'skipped={len(skipped)}')
+        sys.stderr.write(f'FAILED ({", ".join(parts)})\n')
+        return 1
+    if skipped:
+        sys.stderr.write(f'OK (skipped={len(skipped)})\n')
     else:
-        names = unittest.defaultTestLoader.getTestCaseNames(OfflineTests)
-        workers = max(1, min(4, os.cpu_count() or 1))
+        sys.stderr.write('OK\n')
+    return 0
 
-        def run_one(name):
-            result = unittest.TestResult()
-            OfflineTests(name).run(result)
-            return name, result
 
-        failures = []
-        errors = []
-        skipped = 0
-        ran = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            for _, res in pool.map(run_one, names):
-                ran += res.testsRun
-                skipped += len(res.skipped)
-                failures.extend(res.failures)
-                errors.extend(res.errors)
-        for test, trace in failures:
-            sys.stderr.write(f'FAIL: {test}\n{trace}\n')
-        for test, trace in errors:
-            sys.stderr.write(f'ERROR: {test}\n{trace}\n')
-        if failures or errors:
-            sys.stderr.write(
-                f'FAILED (tests={ran}, failures={len(failures)}, errors={len(errors)}, skipped={skipped})\n'
-            )
-            raise SystemExit(1)
-        sys.stderr.write(f'Ran {ran} tests in parallel ({workers} workers) OK (skipped={skipped})\n')
+if __name__ == '__main__':
+    if len(sys.argv) == 1:
+        raise SystemExit(_run_parallel())
+    unittest.main()

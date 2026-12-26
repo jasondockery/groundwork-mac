@@ -335,6 +335,12 @@ skip_platform_only_check() {
 }
 
 fail() {
+  # Disarm the suite TERM trap before exit triggers the EXIT trap. On bash 3.2,
+  # a pending TERM can run between exit and the first line of report_and_cleanup,
+  # abandoning the receipt if the first TERM was consumed inside a sourced
+  # bounded runner's swapped trap.
+  validation_terminating=1
+  trap '' TERM
   fail_reason="$1"
   echo "$1" >&2
   exit 1
@@ -541,8 +547,7 @@ report_and_cleanup() {
   local platform_label platform_arch budget_state report_failed tree_changed
   local passed_count skipped_count failed_count cancelled_count source_observation_complete tree_summary
   local canonical_checks_expected canonical_checks_observed
-  # A second TERM (the supervisor signals the whole group once) must not cut
-  # this receipt-writing cleanup short.
+  # A late or external TERM must not cut this receipt-writing cleanup short.
   trap '' TERM
   if [[ "$status" -ne 0 && -z "$fail_reason" ]]; then
     fail_reason="line $failed_line exited $status: $failed_command"
@@ -792,13 +797,13 @@ PY
   exit "$status"
 }
 trap 'report_and_cleanup "$?" "$LINENO" "$BASH_COMMAND"' EXIT
-# The hard-deadline supervisor stops the suite with TERM. Bash's default TERM
-# action exits without running the EXIT trap, which would lose the receipt and
-# leave the concurrent maintenance group running; exit through it instead.
-# A deadline delivers TERM twice (the group signal and the supervisor's
-# forwarded copy). macOS bash 3.2 can run this trap again while the EXIT trap
-# is starting, and a second exit there would abandon the receipt, so only the
-# first TERM acts, and none acts once report_and_cleanup has started.
+# The hard-deadline supervisor stops the suite with a single group TERM. Bash's
+# default TERM action exits without running the EXIT trap, which would lose the
+# receipt and leave the concurrent maintenance group running; exit through it
+# instead. Guard against any late or external second TERM: macOS bash 3.2 can
+# run this trap while the EXIT trap is starting, and a second exit there would
+# abandon the receipt, so only the first TERM acts, and none acts once fail or
+# report_and_cleanup has started.
 validation_terminating=0
 trap 'if [[ "$validation_terminating" -eq 0 ]]; then
   validation_terminating=1
@@ -1264,6 +1269,7 @@ scripts = [
     "tests/test_core_pin.py",
     "tests/test_ci_install_linux_tools.py",
     "tests/test_docker_build_affected.py",
+    "tests/test_syncthing_obsidian.py",
 ]
 
 def run_one(path: str) -> tuple[str, int, str, str]:
@@ -10593,6 +10599,8 @@ EOF
   # bound starts, so a deadline or grace measured with -ge ends early every run.
   /bin/bash scripts/test-maintenance-runner \
     || fail "the shared bounded runner ended a declared deadline or grace early"
+  /bin/bash scripts/test-brew-cancel-grace \
+    || fail "the Homebrew cancellation grace ended early on a whole-second clock boundary"
   /bin/bash scripts/test-mas-auth-deadline \
     || fail "Mac App Store authorization ended a 1s deadline on the clock boundary"
 
@@ -14046,8 +14054,7 @@ SH
       fail "tmux fixture pane never printed $sentinel"
     }
     copylast_window() { # start a scenario script as a pane's only process
-      tmux -L "$copylast_socket" new-window -c "$copylast_dir" "$copylast_dir/$1"
-      tmux -L "$copylast_socket" display-message -p '#{pane_id}'
+      tmux -L "$copylast_socket" new-window -P -F '#{pane_id}' -c "$copylast_dir" "$copylast_dir/$1"
     }
     # Each scenario script is the pane's only process and prints OSC 133 prompt
     # marks exactly where a shell with integration would, so no interactive
@@ -14060,7 +14067,7 @@ mark; printf '~/demo $ cat trap.txt\n'
 printf ' 󰀵  …/groundwork ❯ rm -rf fake-prompt-in-output\n'
 printf 'badge 󰀵 in output text\n'
 printf 'READY-A\n'
-mark; printf '~/demo $ '
+mark; printf '~/demo $ READY-A-IDLE\n'
 sleep 300
 SH
     # Same history, but the newest mark is a command still producing output —
@@ -14081,7 +14088,7 @@ SH
     cat >"$copylast_dir/scenario-fresh.sh" <<'SH'
 #!/bin/sh
 printf 'READY-C\n'
-printf '\033]133;A\033\\'; printf '~/demo $ '
+printf '\033]133;A\033\\'; printf '~/demo $ READY-C-IDLE\n'
 sleep 300
 SH
     cat >"$copylast_dir/scenario-nomarks.sh" <<'SH'
@@ -14127,13 +14134,16 @@ EOF
     # idle prompt; hostile prompt-looking text and OS badge glyphs inside the
     # output are copied through, never treated as block boundaries.
     completed_pane="$(tmux -L "$copylast_socket" display-message -p '#{pane_id}')"
-    copylast_wait "$completed_pane" 'READY-A'
+    copylast_wait "$completed_pane" 'READY-A-IDLE'
     # Pre-existing paste buffers must survive: the helper reads and deletes its
     # own selection buffer, never one the user put there.
     tmux -L "$copylast_socket" set-buffer 'USER-BUFFER-ONE'
     tmux -L "$copylast_socket" set-buffer 'USER-BUFFER-TWO'
     run_copylast "$completed_pane" >"$copylast_dir/msg-a" 2>&1 \
-      || fail "tmux-copy-last failed on a pane with a completed command"
+      || {
+        sed 's/^/    /' "$copylast_dir/msg-a" >&2 || true
+        fail "tmux-copy-last failed on a pane with a completed command"
+      }
     copylast_all="$(tmux -L "$copylast_socket" list-buffers -F '#{buffer_sample}')"
     grep -qF 'USER-BUFFER-ONE' <<<"$copylast_all" \
       || fail "tmux-copy-last destroyed a pre-existing user paste buffer"
@@ -14155,12 +14165,15 @@ EOF
     running_pane="$(copylast_window scenario-running.sh)"
     copylast_wait "$running_pane" 'READY-B'
     run_copylast "$running_pane" >"$copylast_dir/msg-b" 2>&1 \
-      || fail "tmux-copy-last failed on a pane with a running command"
+      || {
+        sed 's/^/    /' "$copylast_dir/msg-b" >&2 || true
+        fail "tmux-copy-last failed on a pane with a running command"
+      }
     tmux -L "$copylast_socket" save-buffer -b groundwork-copy-last - >"$copylast_dir/buffer-b"
     diff -u "$copylast_dir/expected-block" <(tail -n +2 "$copylast_dir/buffer-b")
     # A pane whose only mark is the idle prompt has no completed command.
     fresh_pane="$(copylast_window scenario-fresh.sh)"
-    copylast_wait "$fresh_pane" 'READY-C'
+    copylast_wait "$fresh_pane" 'READY-C-IDLE'
     if run_copylast "$fresh_pane" >"$copylast_dir/msg-c" 2>&1; then
       fail "tmux-copy-last selected something in a pane with no completed command"
     fi
@@ -14180,7 +14193,10 @@ EOF
     # shell integration sequence that closes the command block.
     copylast_wait "$huge_pane" 'READY-E-IDLE'
     run_copylast "$huge_pane" >"$copylast_dir/msg-e" 2>&1 \
-      || fail "tmux-copy-last failed on oversized output"
+      || {
+        sed 's/^/    /' "$copylast_dir/msg-e" >&2 || true
+        fail "tmux-copy-last failed on oversized output"
+      }
     tmux -L "$copylast_socket" save-buffer -b groundwork-copy-last - >"$copylast_dir/buffer-e"
     grep -qF '[tmux-copy-last: truncated' "$copylast_dir/buffer-e"
     # The cap covers the FINAL payload — header and truncation notice included —
@@ -14206,8 +14222,11 @@ EOF
     # 8192, not a hair above the header: a CI checkout path is long, and a cap the
     # header alone cannot fit is a correct REFUSAL, not a bug — testing that here
     # would only assert the runner's path length.
-    GROUNDWORK_COPY_MAX_BYTES=8192 run_copylast "$huge_pane" >/dev/null 2>&1 \
-      || fail "tmux-copy-last failed under a tight byte budget"
+    GROUNDWORK_COPY_MAX_BYTES=8192 run_copylast "$huge_pane" >"$copylast_dir/msg-tiny" 2>&1 \
+      || {
+        sed 's/^/    /' "$copylast_dir/msg-tiny" >&2 || true
+        fail "tmux-copy-last failed under a tight byte budget"
+      }
     tmux -L "$copylast_socket" save-buffer -b groundwork-copy-last - >"$copylast_dir/buffer-tiny"
     tiny_bytes="$(wc -c <"$copylast_dir/buffer-tiny" | tr -d ' ')"
     ((tiny_bytes <= 8192)) || fail "tmux-copy-last ignored a tight byte cap ($tiny_bytes bytes)"
@@ -14228,16 +14247,18 @@ while [ "$i" -lt 400 ]; do
   i=$((i + 1))
 done
 printf 'READY-U\n'
-printf '\033]133;A\033\\'; printf '\n~/demo $ '
+printf '\033]133;A\033\\'; printf '\n~/demo $ READY-U-IDLE\n'
 sleep 300
 SH
     chmod +x "$copylast_dir/scenario-utf8.sh"
-    tmux -L "$copylast_socket" new-window -c "$copylast_dir/ünïcode 🚀" \
-      "$copylast_dir/scenario-utf8.sh"
-    utf8_pane="$(tmux -L "$copylast_socket" display-message -p '#{pane_id}')"
-    copylast_wait "$utf8_pane" 'READY-U'
-    GROUNDWORK_COPY_MAX_BYTES=4096 run_copylast "$utf8_pane" >/dev/null 2>&1 \
-      || fail "tmux-copy-last failed on multibyte output"
+    utf8_pane="$(tmux -L "$copylast_socket" new-window -P -F '#{pane_id}' -c "$copylast_dir/ünïcode 🚀" \
+      "$copylast_dir/scenario-utf8.sh")"
+    copylast_wait "$utf8_pane" 'READY-U-IDLE'
+    GROUNDWORK_COPY_MAX_BYTES=4096 run_copylast "$utf8_pane" >"$copylast_dir/msg-utf8" 2>&1 \
+      || {
+        sed 's/^/    /' "$copylast_dir/msg-utf8" >&2 || true
+        fail "tmux-copy-last failed on multibyte output"
+      }
     tmux -L "$copylast_socket" save-buffer -b groundwork-copy-last - >"$copylast_dir/buffer-utf8"
     utf8_bytes="$(wc -c <"$copylast_dir/buffer-utf8" | tr -d ' ')"
     ((utf8_bytes <= 4096)) \
@@ -18895,8 +18916,12 @@ PY
   done
   # The GitHub token reaches the apply only as a BuildKit secret env, never as
   # an ARG, ENV, or copied file, so it cannot enter image history or a layer.
-  dockerfile_apply='RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN chezmoi --source /opt/groundwork apply'
+  # Throwaway download caches are removed in the same layer so image export and
+  # GHA cache do not carry gigabytes of already-extracted archives.
+  # shellcheck disable=SC2016 # Dockerfile expands $HOME inside the container build.
+  dockerfile_apply='RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN chezmoi --source /opt/groundwork apply && rm -rf "$HOME/.cache/Homebrew" "$HOME/.cache/mise" && sudo rm -rf /var/lib/apt/lists/*'
   grep -qxF "$dockerfile_apply" Dockerfile
+  grep -qF "type=gha,mode=max,compression=zstd,force-compression=true" .github/workflows/ci.yml
   assert_no_matches "Dockerfile must pass GitHub tokens only as BuildKit secrets" \
     rg -n -i '^[[:space:]]*(ARG|ENV)[[:space:]].*(GITHUB_TOKEN|GH_TOKEN)|build-args?:.*TOKEN|--build-arg[ =][^ ]*TOKEN' \
     Dockerfile .github/workflows

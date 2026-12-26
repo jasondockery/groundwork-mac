@@ -48,6 +48,15 @@ source = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 dispatch = 'if [[ "$suite" == "full" ]]; then\n  validate_full\nelse\n'
 if source.count(dispatch) != 1:
     raise SystemExit("validate-groundwork suite dispatch not found")
+exit_trap = "trap 'report_and_cleanup \"$?\" \"$LINENO\" \"$BASH_COMMAND\"' EXIT"
+if source.count(exit_trap) != 1:
+    raise SystemExit("validate-groundwork EXIT trap not found")
+instrumented_exit_trap = (
+    "trap 'fixture_exit_status=\"$?\"; "
+    "if [[ \"${GROUP_FIXTURE_INJECT_EXIT_TERM:-0}\" == \"1\" ]]; then "
+    "kill -TERM \"$$\"; fi; "
+    "report_and_cleanup \"$fixture_exit_status\" \"$LINENO\" \"$BASH_COMMAND\"' EXIT"
+)
 fixture = r'''
 validate_update_maintenance_group() {
   check "fixture group completed check"
@@ -84,7 +93,10 @@ validate_update() {
 }
 
 '''
-pathlib.Path(sys.argv[2]).write_text(source.replace(dispatch, fixture + dispatch), encoding="utf-8")
+pathlib.Path(sys.argv[2]).write_text(
+    source.replace(exit_trap, instrumented_exit_trap).replace(dispatch, fixture + dispatch),
+    encoding="utf-8",
+)
 PY
 chmod +x "$checkout/scripts/"*
 git -C "$checkout" init -q
@@ -112,15 +124,17 @@ SH
 chmod +x "$fixture/in-flight-plain" "$fixture/in-flight-late-fork"
 
 status=0
-# scenario mode in-flight deadline -> runs the fixture validator, sets $status
+# scenario mode in-flight deadline [inject-exit-term] -> runs the fixture validator, sets $status
 run_scenario() {
-  local name="$1" mode="$2" in_flight="$3" deadline="$4" directory="$fixture/$1"
+  local name="$1" mode="$2" in_flight="$3" deadline="$4" inject_exit_term="${5:-0}"
+  local directory="$fixture/$1"
   mkdir -p "$directory/tmp"
   cp "$fixture/in-flight-$in_flight" "$directory/in-flight"
   status=0
   env -u GROUNDWORK_VALIDATION_DEADLINE_PARENT -u GROUNDWORK_VALIDATION_PROCESS_GROUP \
     -u GITHUB_ACTIONS -u GITHUB_STEP_SUMMARY \
     TMPDIR="$directory/tmp" GROUP_FIXTURE_DIR="$directory" GROUP_FIXTURE_MODE="$mode" \
+    GROUP_FIXTURE_INJECT_EXIT_TERM="$inject_exit_term" \
     "$checkout/scripts/validate-groundwork" --suite update \
     --deadline-seconds "$deadline" --report "$directory/receipt.json" \
     >"$directory/stdout" 2>"$directory/stderr" || status=$?
@@ -189,6 +203,15 @@ run_scenario bounded bounded plain 3
 expect_row bounded result failed
 expect_row bounded "fixture main check" failed
 expect_row bounded "fixture group in-flight check" cancelled
+
+# Even if a second TERM arrives deterministically at EXIT-trap entry after the
+# bounded runner restores the suite TERM trap, fail() has already disarmed TERM
+# so report_and_cleanup still writes the receipt on bash 3.2 and 5.x.
+run_scenario bounded-late-term bounded plain 3 1
+[[ "$status" -ne 0 ]] || fail "bounded-late-term: a deadline-stopped suite exited 0"
+expect_row bounded-late-term result failed
+expect_row bounded-late-term "fixture main check" failed
+expect_row bounded-late-term "fixture group in-flight check" cancelled
 
 # L6: a process forked during termination, in its own session, is still stopped.
 started="$(date +%s)"
