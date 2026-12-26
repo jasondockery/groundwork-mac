@@ -187,7 +187,7 @@ dc_runtimes_filter='
   | @tsv'
 
 dc_plan_simulator_runtimes() {
-  local status=0 count kib names
+  local status=0 count kib size names
   dc_simctl_usable || return 0
   dc_query "list simulator runtimes" xcrun simctl runtime list --json || status=$?
   if [[ "$status" -ne 0 ]]; then
@@ -196,7 +196,7 @@ dc_plan_simulator_runtimes() {
   fi
   dc_tidy_runtimes="$dc_work/runtimes.tsv"
   if ! jq -r "$dc_runtimes_filter" "$dc_output" >"$dc_tidy_runtimes" 2>/dev/null \
-    || LC_ALL=C awk -F '\t' 'NF != 4 || $1 !~ /^[A-Za-z0-9-]+$/ || $4 !~ /^[0-9]+$/ { bad = 1 } END { exit !bad }' "$dc_tidy_runtimes"; then
+    || LC_ALL=C awk -F '\t' 'NF != 4 || $1 !~ /^[A-Za-z0-9][A-Za-z0-9-]*$/ || $4 !~ /^[0-9]+$/ { bad = 1 } END { exit !bad }' "$dc_tidy_runtimes"; then
     DC_PLAN_TEXT="simctl returned a runtime list that could not be read"
     return 0
   fi
@@ -207,12 +207,13 @@ dc_plan_simulator_runtimes() {
     return 0
   fi
   kib="$(LC_ALL=C awk -F '\t' '{ sum += $4 } END { printf "%.0f", sum / 1024 }' "$dc_tidy_runtimes")"
+  size="$(dc_format_kib "$kib")"
   names="$(LC_ALL=C awk -F '\t' '{ printf "%s%s %s", (NR > 1 ? ", " : ""), $2, $3 }' "$dc_tidy_runtimes" | dc_clean_text)"
   DC_PLAN_STATE="ready"
-  DC_PLAN_TEXT="$count older runtime(s), $(dc_format_kib "$kib"): $names."
+  DC_PLAN_TEXT="$count older runtime(s), $size: $names."
   DC_PLAN_COMMAND="xcrun simctl runtime delete IDENTIFIER, for each one listed"
-  DC_PLAN_QUESTION="Delete $count older simulator runtime(s), $(dc_format_kib "$kib"): $names? The newest per platform stays, and Xcode can download others again."
-  DC_PLAN_KEY="$(LC_ALL=C cut -f 1 "$dc_tidy_runtimes" | LC_ALL=C sort | cksum)"
+  DC_PLAN_QUESTION="Delete $count older simulator runtime(s), $size: $names? The newest per platform stays, and Xcode can download others again."
+  DC_PLAN_KEY="$({ printf '%s\n' "$size"; LC_ALL=C sort "$dc_tidy_runtimes"; } | cksum)"
 }
 
 dc_act_simulator_runtimes() {

@@ -2245,16 +2245,26 @@ fi
 
 # Docker and tool-cache maintenance stands down while test processes run, so a
 # test run never loses a store or cache it is using. The shared helper recognizes
-# them, through groundwork-disk-tidy. Prints why to stand down, or nothing. An
-# update that has not installed the command yet keeps its earlier behavior; a
-# check that cannot answer stands down, because it cannot rule a test run out.
-test_run_stand_down() {
-  local output status=0 tidy="$HOME/.local/bin/groundwork-disk-tidy"
+# them, through groundwork-disk-tidy. Sets test_run_stand_down_kind ("", "test-run",
+# or "test-run-unknown") and test_run_stand_down_reason. An update that has not
+# installed the command yet keeps its earlier behavior; a check that cannot answer
+# stands down, because it cannot rule a test run out.
+check_test_run_stand_down() {
+  local output="" status=0 tidy="$HOME/.local/bin/groundwork-disk-tidy"
+  test_run_stand_down_kind=""
+  test_run_stand_down_reason=""
   [[ -x "$tidy" ]] || return 0
   output="$("$tidy" --test-runs 2>/dev/null)" || status=$?
   case "$status" in
     10) ;;
-    *) printf '%s\n' "${output:-the test-run check could not answer}" ;;
+    0)
+      test_run_stand_down_kind="test-run"
+      test_run_stand_down_reason="${output:-test processes are running}"
+      ;;
+    *)
+      test_run_stand_down_kind="test-run-unknown"
+      test_run_stand_down_reason="${output:-the test-run check could not answer}"
+      ;;
   esac
 }
 
@@ -2336,8 +2346,10 @@ elif [[ -x "$HOME/.local/bin/groundwork-cleanup" ]]; then
   cleanup_receipt="$runner_receipt_dir/package-maintenance.tsv"
   : >"$cleanup_receipt"
   exec 9>"$cleanup_receipt"
+  check_test_run_stand_down
   GROUNDWORK_CLEANUP_RECEIPT_FD=9 \
-    GROUNDWORK_CLEANUP_STAND_DOWN="$(test_run_stand_down)" \
+    GROUNDWORK_CLEANUP_STAND_DOWN="$test_run_stand_down_reason" \
+    GROUNDWORK_CLEANUP_STAND_DOWN_KIND="$test_run_stand_down_kind" \
     "$HOME/.local/bin/groundwork-cleanup" --yes || maintenance_status=$?
   exec 9>&-
   cleanup_receipt_valid=1
@@ -2375,6 +2387,14 @@ elif [[ -x "$HOME/.local/bin/groundwork-cleanup" ]]; then
           receipt_npm_seen=1
         fi
         ;;
+      npm:skipped-test-run-unknown)
+        if [[ "$receipt_npm_seen" -eq 1 ]]; then
+          cleanup_receipt_valid=0
+        else
+          maintenance_npm="skipped · test-run check could not answer"
+          receipt_npm_seen=1
+        fi
+        ;;
       pnpm:completed | pnpm:not-due | pnpm:failed | pnpm:unknown)
         if [[ "$receipt_pnpm_seen" -eq 1 ]]; then
           cleanup_receipt_valid=0
@@ -2388,6 +2408,14 @@ elif [[ -x "$HOME/.local/bin/groundwork-cleanup" ]]; then
           cleanup_receipt_valid=0
         else
           maintenance_pnpm="skipped · test processes running"
+          receipt_pnpm_seen=1
+        fi
+        ;;
+      pnpm:skipped-test-run-unknown)
+        if [[ "$receipt_pnpm_seen" -eq 1 ]]; then
+          cleanup_receipt_valid=0
+        else
+          maintenance_pnpm="skipped · test-run check could not answer"
           receipt_pnpm_seen=1
         fi
         ;;
@@ -2694,9 +2722,13 @@ elif [[ "$skip_maintenance" -eq 1 ]]; then
     docker_maintenance_status=1
     echo "Groundwork: earlier Docker scratch maintenance is still pending." >&2
   fi
-elif docker_stand_down="$(test_run_stand_down)" && [[ -n "$docker_stand_down" ]]; then
-  docker_maintenance_result="skipped-test-run"
-  echo "Docker scratch maintenance skipped because $docker_stand_down. The next run tries again."
+elif check_test_run_stand_down && [[ -n "$test_run_stand_down_reason" ]]; then
+  if [[ "$test_run_stand_down_kind" == "test-run-unknown" ]]; then
+    docker_maintenance_result="skipped-test-run-unknown"
+  else
+    docker_maintenance_result="skipped-test-run"
+  fi
+  echo "Docker scratch maintenance skipped because $test_run_stand_down_reason. The next run tries again."
   if [[ -f "$docker_pending" ]]; then
     docker_maintenance_status=1
     echo "Groundwork: earlier Docker scratch maintenance is still pending." >&2

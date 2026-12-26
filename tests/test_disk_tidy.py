@@ -180,7 +180,7 @@ class Fixture(unittest.TestCase):
             env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
         )
 
-    def run_pty(self, answers):
+    def run_pty(self, answers, before_answer=None):
         pid, master = pty.fork()
         if pid == 0:
             os.execve(str(CORE_HELPER), [str(CORE_HELPER), "run", "--steps", str(STEPS)], self.env)
@@ -203,6 +203,8 @@ class Fixture(unittest.TestCase):
                         break
                     output += chunk
                 if pending and output.count(b"[y/N] ") > answered:
+                    if before_answer and answered in before_answer:
+                        before_answer[answered]()
                     answered += 1
                     os.write(master, pending.pop(0))
         except AssertionError:
@@ -273,6 +275,30 @@ class MacStepsTest(Fixture):
         code, out = self.run_pty([b"n\n", b"\n", b"n\n"])
         self.assertEqual(code, 0, out)
         self.assertEqual([c for c in self.commands() if "delete OLD" in c], [])
+
+    def test_runtime_size_change_after_question_skips_deletion(self):
+        def grow_old_runtime():
+            changed = {key: {**value, "identifier": key} for key, value in RUNTIMES.items()}
+            changed["OLD-IOS"]["sizeBytes"] = 2147483648
+            (self.state / "runtimes.json").write_text(json.dumps(changed))
+
+        code, out = self.run_pty([b"n\n", b"y\n", b"n\n"], before_answer={1: grow_old_runtime})
+        self.assertEqual(code, 0, out)
+        self.assertIn("Delete 1 older simulator runtime(s), 1.0 GiB: iOS 18.9?", out)
+        self.assertEqual([c for c in self.commands() if "runtime delete" in c], [])
+        self.assertIn("changed after the question", out)
+
+    def test_leading_dash_runtime_identifier_is_rejected(self):
+        bad_runtimes = {
+            "--all": {**RUNTIMES["OLD-IOS"], "identifier": "--all"},
+            "NEW-IOS": {**RUNTIMES["NEW-IOS"], "identifier": "NEW-IOS"},
+        }
+        (self.state / "runtimes.json").write_text(json.dumps(bad_runtimes))
+        result = self.run_core()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Older simulator runtimes: not available", result.stdout)
+        self.assertIn("simctl returned a runtime list that could not be read", result.stdout)
+        self.assertEqual([c for c in self.commands() if "runtime delete" in c], [])
 
     def test_unreadable_simctl_output_deletes_nothing(self):
         for devices, runtimes in (

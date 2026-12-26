@@ -358,7 +358,8 @@ wider.
 - **Test processes hold back every Docker and tool-cache step in `update-all`.**
   The shared helper recognizes them (`groundwork-disk-tidy --test-runs`). The
   disk-tidy steps stand down, and so do the earlier `npm cache verify`, `pnpm store
-  prune`, and Docker scratch steps, which report `skipped-test-run`. Those leave
+  prune`, and Docker scratch steps, which report `skipped-test-run` (or
+  `skipped-test-run-unknown` when the test-run check could not answer). Those leave
   their cadence alone, and an earlier pending repair still fails the run. A check
   that cannot answer stands down, because it cannot rule a test run out. Homebrew
   continues: its upgrades have already run by then. A direct `groundwork-cleanup

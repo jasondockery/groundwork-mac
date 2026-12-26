@@ -131,6 +131,18 @@ if [[ "$tool_cache_stand_down" =~ [[:cntrl:]] ]]; then
   echo "groundwork-cleanup: the internal stand-down reason is invalid." >&2
   exit 64
 fi
+tool_cache_stand_down_kind="${GROUNDWORK_CLEANUP_STAND_DOWN_KIND:-}"
+case "$tool_cache_stand_down_kind" in
+  "" | test-run | test-run-unknown) ;;
+  *)
+    echo "groundwork-cleanup: the internal stand-down kind is invalid." >&2
+    exit 64
+    ;;
+esac
+tool_cache_stand_down_receipt="skipped-test-run"
+if [[ "$tool_cache_stand_down_kind" == "test-run-unknown" ]]; then
+  tool_cache_stand_down_receipt="skipped-test-run-unknown"
+fi
 
 cleanup_receipt_fd="${GROUNDWORK_CLEANUP_RECEIPT_FD:-}"
 if [[ -n "$cleanup_receipt_fd" ]]; then
@@ -2234,7 +2246,7 @@ if [[ -n "$npm_provider" && -n "$tool_cache_stand_down" ]]; then
   echo
   echo "npm"
   echo "  Skipped because $tool_cache_stand_down. The next run tries again."
-  npm_receipt_status="skipped-test-run"
+  npm_receipt_status="$tool_cache_stand_down_receipt"
 elif [[ -n "$npm_provider" ]]; then
   echo
   echo "npm"
@@ -2308,7 +2320,7 @@ fi
 if [[ -n "$tool_cache_stand_down" ]]; then
   # Touches no store and leaves the cadence alone, so the next run decides again.
   # An earlier pending repair still fails the run below.
-  pnpm_receipt_status="skipped-test-run"
+  pnpm_receipt_status="$tool_cache_stand_down_receipt"
   echo "  Skipped because $tool_cache_stand_down. No pnpm store was touched; the next run tries again."
 elif [[ "$pnpm_discovery_failed" -ne 0 && -f "$pending_dir/pnpm" ]]; then
   # A real earlier repair (a prune that started or failed) stays pending and
