@@ -2321,24 +2321,40 @@ EOF
     "$brew_output_fixture/installed-null.tsv" \
     || fail "an unrelated outdated cask was not kept eligible alongside an installed: null cask"
 
-  # A cask whose declared .app bundle is missing from /Applications has a broken
-  # Caskroom entry and must be classified as review/broken-caskroom instead of
-  # entering consent or current lanes, while casks with present .app bundles or
-  # no .app artifacts keep their normal classification.
-  mkdir -p "$brew_output_fixture/apps-check/Present.app"
+  # A cask whose declared .app bundle is missing has a broken Caskroom entry
+  # and must be classified as review/broken-caskroom instead of entering
+  # consent or current lanes, while casks with present .app bundles (including
+  # custom --appdir, subdirectory, or renamed targets), disabled/deprecated
+  # casks, and non-app (pkg/font/CLI) casks keep their normal classification.
+  mkdir -p \
+    "$brew_output_fixture/apps-check/Present.app" \
+    "$brew_output_fixture/apps-check/Utilities/UtilApp.app" \
+    "$brew_output_fixture/apps-check/Renamed.app" \
+    "$brew_output_fixture/user-apps-check/VLC.app"
   missing_app_dir="$(cd "$brew_output_fixture/apps-check" && pwd -P)"
-  cat >"$brew_output_fixture/missing-app-meta.json" <<'EOF'
+  user_app_dir="$(cd "$brew_output_fixture/user-apps-check" && pwd -P)"
+  cat >"$brew_output_fixture/missing-app-meta.json" <<EOF
 {
   "formulae": [],
   "casks": [
     {"token":"discord","installed":"0.0.422","version":"0.0.429","sha256":"sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Discord.app"]},{"uninstall":[{"launchctl":["com.hnc.Discord"]}]}]},
     {"token":"present-priv","installed":"1.0","version":"1.1","sha256":"sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Present.app"]},{"uninstall":[{"launchctl":["com.example.present"]}]}]},
     {"token":"current-missing","installed":"2.0","version":"2.0","sha256":"sha","auto_updates":false,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Missing.app"]}]},
+    {"token":"user-appdir","installed":"3.0.20","version":"3.0.21","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[{"app":["VLC.app"],"target":"$user_app_dir/VLC.app"}]},
+    {"token":"user-appdir-missing","installed":"3.0.20","version":"3.0.21","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[{"app":["Absent.app"],"target":"$user_app_dir/Absent.app"}]},
+    {"token":"subdir-target","installed":"1.0","version":"1.1","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[{"app":["UtilApp.app"],"target":"/Applications/Utilities/UtilApp.app"}]},
+    {"token":"renamed-target","installed":"1.0","version":"1.0","sha256":"sha","auto_updates":false,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Source.app"],"target":"/Applications/Renamed.app"}]},
+    {"token":"disabled-missing","installed":"1.0","version":"1.1","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":true,"artifacts":[{"app":["Disabled.app"]}]},
+    {"token":"deprecated-missing","installed":"1.0","version":"1.0","sha256":"sha","auto_updates":false,"pinned":false,"outdated":false,"deprecated":true,"disabled":false,"artifacts":[{"app":["Deprecated.app"]}]},
+    {"token":"pkg-only","installed":"1.0","version":"1.1","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[{"pkg":["Some.pkg"]}]},
+    {"token":"font-only","installed":"1.0","version":"1.0","sha256":"sha","auto_updates":false,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"font":["Example.ttf"]}]},
     {"token":"cli-only","installed":"1.0","version":"1.1","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[]}
   ]
 }
 EOF
-  printf '%s\n' discord present-priv current-missing cli-only >"$brew_output_fixture/missing-app-expected"
+  printf '%s\n' discord present-priv current-missing user-appdir user-appdir-missing \
+    subdir-target renamed-target disabled-missing deprecated-missing pkg-only font-only cli-only \
+    >"$brew_output_fixture/missing-app-expected"
   gw_brew_classify_cask_metadata \
     "$brew_output_fixture/missing-app-meta.json" \
     "$brew_output_fixture/missing-app-expected" \
@@ -2355,9 +2371,44 @@ EOF
   grep -qx $'current-missing\treview\tbroken-caskroom\t2.0\t2.0\tMissing.app' \
     "$brew_output_fixture/missing-app.tsv" \
     || fail "a current cask missing its .app bundle was not classified as review/broken-caskroom"
+  grep -qx $'user-appdir\teligible\tordinary\t3.0.20\t3.0.21\tVLC.app' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a cask installed outside /Applications via target was falsely flagged broken-caskroom"
+  grep -qx $'user-appdir-missing\treview\tbroken-caskroom\t3.0.20\t3.0.21\tAbsent.app' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a cask missing its custom-appdir target bundle was not classified as review/broken-caskroom"
+  grep -qx $'subdir-target\teligible\tordinary\t1.0\t1.1\tUtilApp.app' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a cask installed in a subdirectory target was falsely flagged broken-caskroom"
+  grep -qx $'renamed-target\tcurrent\tordinary\t1.0\t1.0\tSource.app' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a cask with a renamed target bundle was falsely flagged broken-caskroom"
+  grep -qx $'disabled-missing\tdisabled\tdisabled\t1.0\t1.1\tDisabled.app' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a disabled cask missing its .app bundle was overwritten with broken-caskroom"
+  grep -qx $'deprecated-missing\tdeprecated\tdeprecated\t1.0\t1.0\tDeprecated.app' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a deprecated cask missing its .app bundle was overwritten with broken-caskroom"
+  grep -qx $'pkg-only\teligible\tordinary\t1.0\t1.1\t' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a pkg-only cask was affected by the missing-app check"
+  grep -qx $'font-only\tcurrent\tordinary\t1.0\t1.0\t' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a font-only cask was affected by the missing-app check"
   grep -qx $'cli-only\teligible\tordinary\t1.0\t1.1\t' \
     "$brew_output_fixture/missing-app.tsv" \
     || fail "a cask with no .app artifacts was affected by the missing-app check"
+  jq '.casks[3].artifacts = [{"app":["VLC.app"],"target":"/Applications/../etc/VLC.app"}]' \
+    "$brew_output_fixture/missing-app-meta.json" \
+    >"$brew_output_fixture/bad-target-meta.json"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/bad-target-meta.json" \
+    "$brew_output_fixture/missing-app-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/bad-target.tsv" \
+    "$missing_app_dir" >/dev/null 2>&1; then
+    fail "an unsafe app target path with traversal was accepted"
+  fi
   if gw_brew_classify_cask_metadata \
     "$brew_output_fixture/missing-app-meta.json" \
     "$brew_output_fixture/missing-app-expected" \
@@ -7054,7 +7105,7 @@ EOF
     cat "$update_all_fixture/darwin-discord-missing-app" >&2
     fail "a missing .app bundle on a privileged cask failed the update"
   fi
-  grep -qF "Groundwork review: discord has a broken Caskroom entry (app bundle missing from $discord_missing_apps; 0.0.422 installed, 0.0.429 available in Homebrew) and was skipped." \
+  grep -qF "Groundwork review: discord has a broken Caskroom entry (declared app bundle missing; 0.0.422 installed, 0.0.429 available in Homebrew) and was skipped." \
     "$update_all_fixture/darwin-discord-missing-app" \
     || fail "missing .app bundle was not reported as broken-caskroom"
   grep -qF 'brew reinstall --cask discord' \

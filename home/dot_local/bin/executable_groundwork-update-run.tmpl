@@ -906,8 +906,8 @@ EOF
                 printf 'Groundwork review: %s has a broken Caskroom entry (installed is null; %s available in Homebrew) and was skipped.\n' \
                   "$cask_token" "$cask_available"
               else
-                printf 'Groundwork review: %s has a broken Caskroom entry (app bundle missing from %s; %s installed, %s available in Homebrew) and was skipped.\n' \
-                  "$cask_token" "$applications_dir" "$cask_installed" "$cask_available"
+                printf 'Groundwork review: %s has a broken Caskroom entry (declared app bundle missing; %s installed, %s available in Homebrew) and was skipped.\n' \
+                  "$cask_token" "$cask_installed" "$cask_available"
               fi
               printf '  Repair it with: brew reinstall --cask %s\n' "$cask_token"
               printf '  Or remove the broken entry with: brew uninstall --cask --force %s\n' "$cask_token"
@@ -963,7 +963,7 @@ EOF
         if [[ -s "$consent_auto_outdated_file" ]]; then
           while IFS=$'\t' read -r consent_token consent_reason consent_installed consent_available; do
             [[ -n "$consent_token" ]] || continue
-            if grep -qxF "$consent_token" "$consent_auto_outdated_file"; then
+            if grep -qxF -- "$consent_token" "$consent_auto_outdated_file"; then
               printf '%s\t%s\t%s\t%s\n' \
                 "$consent_token" "$consent_reason" "$consent_installed" "$consent_available" \
                 >>"$consent_cask_file"

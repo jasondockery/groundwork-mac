@@ -412,6 +412,10 @@ gw_brew_classify_cask_metadata() {
                  elif ([.artifacts[] | select(has("app")) | .app[]?] |
                        all(.[]; (type == "string") and test("^[^/|\\x00-\\x1F\\x7F]+[.]app$")) | not) then
                    "artifacts.app has invalid bundle name"
+                 elif ([.artifacts[] | select(has("app") and has("target") and .target != null) | .target] |
+                       all(.[]; (type == "string") and test("^/[^|\\x00-\\x1F\\x7F]+[.]app$") and
+                                (test("(^|/)[.][.]($|/)") | not) and (test("//") | not)) | not) then
+                   "artifacts.app has invalid target path"
                  else empty end)
               ] |
               if length > 0 then "\($label): \(join(", "))" else empty end)
@@ -449,7 +453,12 @@ gw_brew_classify_cask_metadata() {
     return 1
   fi
 
-  if ! jq -r --rawfile vendor_policy "$vendor_policy_file" '
+  local raw_classification_file="$classification_file"
+  if [[ -n "$applications_dir" ]]; then
+    raw_classification_file="${classification_file}.raw.$$"
+  fi
+  if ! jq -r --rawfile vendor_policy "$vendor_policy_file" \
+    --arg include_targets "${applications_dir:+1}" '
       ($vendor_policy | split("\n") | map(select(length > 0))) as $vendor_tokens |
       .casks[] |
       . as $c |
@@ -459,6 +468,9 @@ gw_brew_classify_cask_metadata() {
           keys[] ] |
         any(. == "launchctl" or . == "delete")) as $privileged_replacement |
       ([ $c.artifacts[]? | select(has("app")) | .app[]? ] | unique | join("|")) as $apps |
+      ([ $c.artifacts[]? | select(has("app")) |
+          if (has("target") and .target != null) then .target
+          else .app[]? end ] | unique | join("|")) as $app_targets |
       (if $c.auto_updates and $privileged_replacement then
          "self-updating+privileged-replacement"
        elif $c.auto_updates then "self-updating"
@@ -481,27 +493,41 @@ gw_brew_classify_cask_metadata() {
        elif $c.auto_updates then ["auto-check", "targeted-greedy-auto-updates"]
        elif $c.outdated then ["eligible", "ordinary"]
        else ["current", "ordinary"] end) as $decision |
-      [ $c.token, $decision[0], $decision[1], ($c.installed // "null"), $c.version, $apps ] | @tsv
-    ' "$metadata_file" >"$classification_file"; then
-    rm -f -- "$classification_file"
+      (if $include_targets == "1" then
+         [ $c.token, $decision[0], $decision[1], ($c.installed // "null"), $c.version, $apps, $app_targets ]
+       else
+         [ $c.token, $decision[0], $decision[1], ($c.installed // "null"), $c.version, $apps ]
+       end) | @tsv
+    ' "$metadata_file" >"$raw_classification_file"; then
+    rm -f -- "$raw_classification_file" "$classification_file"
     echo "Groundwork: Homebrew cask classification failed; no cask upgrade was attempted." >&2
     return 1
   fi
 
   if [[ -n "$applications_dir" ]]; then
     local apps_checked_file="${classification_file}.apps.$$"
-    local cask_token cask_disposition cask_reason cask_installed cask_available cask_apps
-    local app_name app_missing
-    local cask_app_names=()
+    local cask_token cask_disposition cask_reason cask_installed cask_available cask_apps cask_app_targets
+    local app_target check_path app_missing
+    local cask_target_list=()
     : >"$apps_checked_file"
     while IFS=$'\t' read -r cask_token cask_disposition cask_reason \
-      cask_installed cask_available cask_apps; do
+      cask_installed cask_available cask_apps cask_app_targets; do
       [[ -n "$cask_token" ]] || continue
-      if [[ "$cask_installed" != "null" && -n "$cask_apps" ]]; then
+      if [[ "$cask_installed" != "null" && "$cask_disposition" != "disabled" &&
+        "$cask_disposition" != "deprecated" && -n "$cask_app_targets" ]]; then
         app_missing=0
-        IFS='|' read -r -a cask_app_names <<<"$cask_apps"
-        for app_name in "${cask_app_names[@]}"; do
-          if [[ ! -d "$applications_dir/$app_name" ]]; then
+        IFS='|' read -r -a cask_target_list <<<"$cask_app_targets"
+        for app_target in "${cask_target_list[@]}"; do
+          if [[ "$app_target" == /* ]]; then
+            if [[ "$applications_dir" != "/Applications" && "$app_target" == /Applications/* ]]; then
+              check_path="$applications_dir/${app_target#/Applications/}"
+            else
+              check_path="$app_target"
+            fi
+          else
+            check_path="$applications_dir/$app_target"
+          fi
+          if [[ ! -d "$check_path" ]]; then
             app_missing=1
             break
           fi
@@ -515,7 +541,8 @@ gw_brew_classify_cask_metadata() {
         "$cask_token" "$cask_disposition" "$cask_reason" \
         "$cask_installed" "$cask_available" "$cask_apps" \
         >>"$apps_checked_file"
-    done <"$classification_file"
+    done <"$raw_classification_file"
+    rm -f -- "$raw_classification_file"
     if ! mv -f -- "$apps_checked_file" "$classification_file"; then
       rm -f -- "$apps_checked_file" "$classification_file"
       echo "Groundwork: Homebrew cask classification failed while recording app bundle checks." >&2
