@@ -960,11 +960,12 @@ semver_gt() {
 
 # Accept only a concrete installed pnpm binary (never a Corepack proxy/wrapper
 # script or a mise shim, which would re-enter the offline path that already
-# failed). Legitimate pnpm <=11 JS bundles (pnpm.cjs) and compiled standalone
-# pnpm binaries mention "corepack" in their bundled JS, so wrapper rejection
-# applies only to small text/script trampolines that invoke corepack.
+# failed). Legitimate pnpm <=11 JS bundles (including minified pnpm.cjs) and
+# compiled standalone binaries are megabytes in size and mention "corepack" in
+# bundled JS, so content inspection applies only to small (<= 4096 B)
+# text/script trampolines that invoke corepack.
 is_direct_pnpm_binary() {
-  local bin="$1" resolved file_desc="" is_text=0
+  local bin="$1" resolved file_desc="" is_text=0 file_bytes=""
   [[ "$bin" == /* && -x "$bin" && ! -d "$bin" ]] || return 1
   ! has_terminal_control "$bin" || return 1
   case "$bin" in
@@ -975,24 +976,25 @@ is_direct_pnpm_binary() {
   ! has_terminal_control "$resolved" || return 1
   case "$resolved" in
     */mise/shims/pnpm | */corepack/dist/* | */corepack/*) return 1 ;;
-    */lib/node_modules/pnpm/bin/pnpm.cjs | */lib/node_modules/pnpm/pnpm) return 0 ;;
   esac
   if [[ -r "$resolved" ]]; then
-    if command -v file >/dev/null 2>&1; then
-      file_desc="$(file -b "$resolved" 2>/dev/null || true)"
-      case "$file_desc" in
-        *[Tt]ext* | *[Ss]cript*) is_text=1 ;;
-      esac
-    elif [[ "$(head -c 2 "$resolved" 2>/dev/null || true)" == "#!" ]]; then
-      is_text=1
-    fi
-    if [[ "$is_text" -eq 1 ]]; then
-      if awk '
-        NR > 40 { exit 1 }
-        /(^|[[:space:];|&"'\''`\(])corepack([[:space:]]|\/|\.(m?js|cjs)|["'\'']|$)/ { found = 1; exit 0 }
-        END { exit !found }
-      ' "$resolved" 2>/dev/null; then
-        return 1
+    file_bytes="$(wc -c <"$resolved" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "$file_bytes" =~ ^[0-9]+$ && "$file_bytes" -le 4096 ]]; then
+      if command -v file >/dev/null 2>&1; then
+        file_desc="$(file -b "$resolved" 2>/dev/null || true)"
+        case "$file_desc" in
+          *[Tt]ext* | *[Ss]cript*) is_text=1 ;;
+        esac
+      elif [[ "$(head -c 2 "$resolved" 2>/dev/null || true)" == "#!" ]]; then
+        is_text=1
+      fi
+      if [[ "$is_text" -eq 1 ]]; then
+        if awk '
+          /(^|[[:space:];|&"'\''`\(\/])corepack([[:space:]]|\/|\.(m?js|cjs)|["'\'']|$)/ { found = 1; exit 0 }
+          END { exit !found }
+        ' "$resolved" 2>/dev/null; then
+          return 1
+        fi
       fi
     fi
   fi

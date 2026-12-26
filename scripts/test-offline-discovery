@@ -1370,52 +1370,61 @@ esac''')
                       '0 known misses reused; complete.', result.stdout)
 
     def test_js_bundle_pnpm_cjs_accepted_while_shim_and_corepack_trampoline_rejected(self):
-        # (1) Symlinked mise shim and small Corepack wrapper script are rejected.
+        # (1) Symlinked mise shim and small Corepack wrapper scripts (both
+        # command-name and path-invoked shell/Node trampolines) are rejected.
         self.repository('sworps-wrapper', offline=True, pin='12.30.1', generation='v11')
         shim = self.root / 'mise/shims/pnpm'
         self.script(shim, 'echo 12.30.1')
         shim_link = self.root / 'alias/pnpm'
         shim_link.parent.mkdir(parents=True, exist_ok=True)
         shim_link.symlink_to(shim)
-        wrapper_prefix = self.root / 'homebrew-wrapper'
-        wrapper_bin = wrapper_prefix / 'bin/pnpm'
-        self.script(wrapper_bin, 'exec corepack pnpm "$@"')
         self.script(self.bin / 'mise', f'''case "$*" in
 'which pnpm') printf '%s\\n' '{shim_link}' ;;
 *) exit 1 ;;
 esac''')
+        wrapper_prefix = self.root / 'homebrew-wrapper'
+        wrapper_bin = wrapper_prefix / 'bin/pnpm'
         self.script(self.bin / 'brew', f'''case "$*" in
 --cache) printf '%s\\n' "$HOME/cache" ;;
 '--prefix pnpm') printf '%s\\n' '{wrapper_prefix}' ;;
 *) ;;
 esac''')
-        rejected = self.run_cleanup('--yes')
-        self.assertEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
-        self.assertIn('no exact pinned repository selected a trusted automatic store', rejected.stdout)
-        self.assertNotIn(' store prune', self.calls.read_text())
+        for body in (
+            'exec corepack pnpm "$@"',
+            'exec /opt/homebrew/bin/corepack pnpm "$@"',
+            'exec node "$basedir/../lib/node_modules/corepack/dist/pnpm.js" "$@"',
+            "import '../lib/node_modules/corepack/dist/pnpm.js'",
+        ):
+            with self.subTest(trampoline=body):
+                self.calls.unlink(missing_ok=True)
+                self.script(wrapper_bin, body)
+                rejected = self.run_cleanup('--yes')
+                self.assertEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
+                self.assertIn('no exact pinned repository selected a trusted automatic store', rejected.stdout)
+                self.assertNotIn(' store prune', self.calls.read_text())
 
-        # (2) Legitimate Homebrew/npm JS-bundle pnpm (bin/pnpm -> .../lib/node_modules/pnpm/bin/pnpm.cjs)
-        # whose bundled source mentions "corepack" (COREPACK_ROOT, corepackDownloadOptions)
+        # (2) A minified single-line pnpm.cjs bundle (> 4096 B) mentioning
+        # 'corepack' OUTSIDE */lib/node_modules/pnpm/* (e.g. mise asdf:pnpm)
         # is accepted as a direct fallback binary.
         self.calls.unlink(missing_ok=True)
-        bundle_prefix = self.root / 'homebrew-cjs/opt/pnpm'
-        bundle_target = bundle_prefix / 'libexec/lib/node_modules/pnpm/bin/pnpm.cjs'
+        bundle_prefix = self.root / 'mise-installs/pnpm/11.4.0'
+        bundle_target = bundle_prefix / 'bin/pnpm.cjs'
         self.make_direct_pnpm(bundle_target, '11.4.0', 'v11')
         bundle_target.write_text(
             bundle_target.read_text()
-            + '# bundled JS reference: COREPACK_ROOT corepackDownloadOptions corepack\n'
+            + '# minified bundle: ' + ('x' * 5000) + " 'corepack' COREPACK_ROOT corepackDownloadOptions\n"
         )
-        bundle_link = bundle_prefix / 'bin/pnpm'
-        bundle_link.parent.mkdir(parents=True, exist_ok=True)
-        bundle_link.symlink_to(bundle_target)
-        self.script(self.bin / 'brew', f'''case "$*" in
+        self.script(self.bin / 'mise', f'''case "$*" in
+'which pnpm') printf '%s\\n' '{bundle_target}' ;;
+*) exit 1 ;;
+esac''')
+        self.script(self.bin / 'brew', '''case "$1" in
 --cache) printf '%s\\n' "$HOME/cache" ;;
-'--prefix pnpm') printf '%s\\n' '{bundle_prefix}' ;;
-*) printf 'brew %s\\n' "$*" >>"$REVIEW_CALLS" ;;
+*) ;;
 esac''')
         accepted = self.run_cleanup('--yes')
         self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
-        self.assertIn('offline fallback via homebrew', accepted.stdout)
+        self.assertIn('offline fallback via mise', accepted.stdout)
         self.assertIn('Stores pruned: 1', accepted.stdout)
 
     def test_incompatible_installed_pnpm_major_or_store_abi_refuses_safely(self):
