@@ -241,8 +241,10 @@ class ZshenvGuardTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(res.stdout, f"{local_bin}:/opt/homebrew/bin:/usr/bin:/bin")
 
+                # Clear PATH inside the shell: Linux zsh replaces an empty
+                # inherited PATH with its default path before ~/.zshenv runs.
                 empty_res = subprocess.run(
-                    [shell_path, "-c", f'. "{zshenv_file}"; printf "%s" "$PATH"'],
+                    [shell_path, "-c", f'PATH=; . "{zshenv_file}"; printf "%s" "$PATH"'],
                     env={"HOME": str(spaced_home), "PATH": ""},
                     text=True,
                     capture_output=True,
