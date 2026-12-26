@@ -53,6 +53,10 @@
 # `gh auth setup-git` writes this same block, but the next `chezmoi apply` wipes it —
 # silently breaking authenticated GitHub pulls. Path resolved at apply time; emitted
 # only when gh is installed.
+# Kept before the [include] of ~/.config/groundwork/github-https.gitconfig: when
+# groundwork-core's owner-routed helper is active, that file resets helper = and takes
+# precedence; when setup is skipped (for example, a mapped account is logged out), this
+# fallback keeps existing HTTPS pushes and fetches working through gh's active account.
 [credential "https://github.com"]
     helper =
     helper = !{{ lookPath "gh" }} auth git-credential
@@ -93,7 +97,11 @@
     # Compact recency table: relative date, tab, branch name.
     recent = "for-each-ref --count=20 --sort=-committerdate refs/heads --format='%(color:cyan)%(committerdate:relative)%(color:reset)%09%(refname:short)'"
 
+# Owner-routed GitHub HTTPS credentials (groundwork-core git-credential/).
+# Absent when setup is skipped (for example, a mapped account is logged out);
+# git ignores missing [include] targets and falls back to the block above.
 [include]
+    path = ~/.config/groundwork/github-https.gitconfig
     path = ~/.gitconfig.local
 {{- if and (eq .chezmoi.os "darwin") (ne .password_manager "none") (ne .signingkey "") }}
 

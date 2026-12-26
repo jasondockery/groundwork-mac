@@ -17,6 +17,8 @@ Options:
                 resolution section
   --commit-identity
                 run only the commit identity guard section
+  --github-https
+                run only the GitHub HTTPS credentials section
   --browser     run only the managed-browser section
   --karabiner   run only the Karabiner compatibility and process section
   --always-on-apps  run only the always-on-app relaunch section
@@ -68,6 +70,14 @@ Sections (all run by default):
                 (~/.config/groundwork/commit-guard-off) is in effect, and the
                 guard's own doctor output (denylist, git identity, Claude Code
                 attribution).
+  GitHub HTTPS credentials
+                the groundwork-core owner-routed GitHub HTTPS credential helper
+                (core/git-credential/check-github-https.sh): whether
+                ~/.config/groundwork/github-https.gitconfig is included and not
+                shadowed, whether the installed helper is executable, whether
+                every mapped account is logged in to gh, and nonce-probe routing
+                outside and inside repositories under your code directory.
+                Read-only; prints no tokens.
   Browser       whether Brave is installed on a desktop Mac, whether it is the
                 default browser, and whether its policy profile is installed.
                 An existing Chrome install is reported as unmanaged and is
@@ -1528,6 +1538,50 @@ commit_identity_section() {
   "$guard" doctor 2>&1 | sed 's/^/  /' || true
 }
 
+gw_doctor_github_https_check_script() {
+  local script_dir candidate working_tree chezmoi_bin jq_bin
+  if [[ -n "${GROUNDWORK_CORE_DIR:-}" && -f "${GROUNDWORK_CORE_DIR}/git-credential/check-github-https.sh" ]]; then
+    printf '%s/git-credential/check-github-https.sh\n' "$GROUNDWORK_CORE_DIR"
+    return 0
+  fi
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  candidate="$(cd "$script_dir/../../.." 2>/dev/null && pwd)/core/git-credential/check-github-https.sh"
+  if [[ -f "$candidate" ]]; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+  chezmoi_bin="$(type -P chezmoi 2>/dev/null || true)"
+  jq_bin="$(type -P jq 2>/dev/null || true)"
+  [[ -n "$chezmoi_bin" && -n "$jq_bin" ]] || return 1
+  working_tree="$("$chezmoi_bin" data --format=json 2>/dev/null | "$jq_bin" -r '.chezmoi.workingTree // empty' 2>/dev/null)" \
+    || return 1
+  [[ "$working_tree" == /* && -f "$working_tree/core/git-credential/check-github-https.sh" ]] || return 1
+  printf '%s/core/git-credential/check-github-https.sh\n' "$working_tree"
+}
+
+github_https_section() {
+  heading "GitHub HTTPS credentials"
+  local check_script owned_file accounts_file code_dir
+  local root_args=()
+  if ! check_script="$(gw_doctor_github_https_check_script)"; then
+    warn "core/git-credential/check-github-https.sh is not available (is the core submodule checked out?); run groundwork-update."
+    return 0
+  fi
+  owned_file="${XDG_CONFIG_HOME:-$HOME/.config}/groundwork/github-https.gitconfig"
+  accounts_file="${GROUNDWORK_GITHUB_HTTPS_ACCOUNTS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/groundwork/github-https-accounts.conf}"
+  if [[ -f "$accounts_file" ]]; then
+    note "local account overrides: $accounts_file"
+  fi
+  if [[ ! -f "$owned_file" ]]; then
+    note "$owned_file is absent; owner-routed GitHub HTTPS credentials are not active (setup skips when gh is missing or a mapped account is logged out, so existing pushes continue via gh's active account)."
+  fi
+  code_dir="${GROUNDWORK_CODE_DIR:-$HOME/code}"
+  if [[ -d "$code_dir" ]]; then
+    root_args=(--root "$code_dir")
+  fi
+  bash "$check_script" ${root_args[@]+"${root_args[@]}"} 2>&1 | sed 's/^/  /' || true
+}
+
 path_shadow_section() {
   heading "PATH shadows"
   local helper="$HOME/.local/bin/groundwork-path-shadow"
@@ -1615,6 +1669,7 @@ while (($#)); do
   case "$1" in
     --ai-tools) section="ai-tools" ;;
     --commit-identity) section="commit-identity" ;;
+    --github-https) section="github-https" ;;
     --browser) section="browser" ;;
     --docker) section="docker" ;;
     --shell) section="shell" ;;
@@ -1653,6 +1708,7 @@ case "$section" in
     path_shadow_section
     ai_tools_section
     commit_identity_section
+    github_https_section
     browser_section
     karabiner_section
     always_on_apps_section
@@ -1669,6 +1725,7 @@ case "$section" in
   path-shadow) path_shadow_section ;;
   ai-tools) ai_tools_section ;;
   commit-identity) commit_identity_section ;;
+  github-https) github_https_section ;;
   browser) browser_section ;;
   karabiner) karabiner_section ;;
   always-on-apps) always_on_apps_section ;;
