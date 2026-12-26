@@ -228,8 +228,14 @@ class GitHubHttpsCredentialsTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertFalse(self.owned.exists())
 
-        # Missing gh skips cleanly.
-        no_gh_env = dict(self.env, PATH="/usr/bin:/bin")
+        # Missing gh skips cleanly (use an isolated PATH with no gh, even when /usr/bin/gh exists).
+        no_gh_bin = self.root / "no-gh-bin"
+        no_gh_bin.mkdir()
+        for tool in ("bash", "sh", "git", "tr", "sed", "env", "dirname"):
+            found = subprocess.run(["which", tool], capture_output=True, text=True, check=False).stdout.strip()
+            if found:
+                (no_gh_bin / tool).symlink_to(found)
+        no_gh_env = dict(self.env, PATH=str(no_gh_bin))
         res = self.run_cmd("bash", str(INSTALL), "--core-dir", str(CORE_CRED), env=no_gh_env)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("gh not found", res.stdout)
