@@ -1,7 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export PATH="$HOME/.local/bin:$PATH:/opt/homebrew/bin:/usr/local/bin"
+# When invoked from update-all / groundwork-update-run, those wrappers prepend
+# /opt/homebrew/bin:/usr/local/bin onto PATH and save the caller's original PATH
+# in GROUNDWORK_PATH_SHADOW_PATH. Restore that caller PATH before appending
+# Homebrew fallbacks so mise/Corepack shims are not artificially shadowed while
+# genuine caller-PATH launcher drift stays visible. Guard ${PATH:+:$PATH} so an
+# unset or empty PATH never fails under set -u or puts "." on PATH.
+if [[ -n "${GROUNDWORK_PATH_SHADOW_PATH:-}" ]]; then
+  export PATH="$HOME/.local/bin:${GROUNDWORK_PATH_SHADOW_PATH}:/opt/homebrew/bin:/usr/local/bin"
+else
+  export PATH="$HOME/.local/bin${PATH:+:$PATH}:/opt/homebrew/bin:/usr/local/bin"
+fi
 
 usage() {
   cat <<'EOF'
@@ -485,12 +495,22 @@ direct_pnpm_offline_env=(
 )
 
 pnpm_store_path_at() {
+  local primary_bin
+  primary_bin="$(command -v pnpm 2>/dev/null || true)"
   cd "$1"
+  if [[ -n "$primary_bin" ]] && is_direct_pnpm_binary "$primary_bin"; then
+    exec "${direct_pnpm_offline_env[@]}" pnpm store path
+  fi
   exec "${offline_probe_env[@]}" pnpm store path
 }
 
 pnpm_version_at() {
+  local primary_bin
+  primary_bin="$(command -v pnpm 2>/dev/null || true)"
   cd "$1"
+  if [[ -n "$primary_bin" ]] && is_direct_pnpm_binary "$primary_bin"; then
+    exec "${direct_pnpm_offline_env[@]}" pnpm --version
+  fi
   exec "${offline_probe_env[@]}" pnpm --version
 }
 
@@ -940,10 +960,11 @@ semver_gt() {
 
 # Accept only a concrete installed pnpm binary (never a Corepack proxy/wrapper
 # script or a mise shim, which would re-enter the offline path that already
-# failed). Compiled standalone pnpm binaries embed the string "corepack" in
-# their JS bundle, so content inspection applies only to text/script wrappers.
+# failed). Legitimate pnpm <=11 JS bundles (pnpm.cjs) and compiled standalone
+# pnpm binaries mention "corepack" in their bundled JS, so wrapper rejection
+# applies only to small text/script trampolines that invoke corepack.
 is_direct_pnpm_binary() {
-  local bin="$1" resolved
+  local bin="$1" resolved file_desc="" is_text=0
   [[ "$bin" == /* && -x "$bin" && ! -d "$bin" ]] || return 1
   ! has_terminal_control "$bin" || return 1
   case "$bin" in
@@ -954,16 +975,25 @@ is_direct_pnpm_binary() {
   ! has_terminal_control "$resolved" || return 1
   case "$resolved" in
     */mise/shims/pnpm | */corepack/dist/* | */corepack/*) return 1 ;;
+    */lib/node_modules/pnpm/bin/pnpm.cjs | */lib/node_modules/pnpm/pnpm) return 0 ;;
   esac
   if [[ -r "$resolved" ]]; then
     if command -v file >/dev/null 2>&1; then
-      if file "$resolved" 2>/dev/null | grep -qiE 'text|script' \
-        && grep -qs corepack "$resolved" 2>/dev/null; then
+      file_desc="$(file -b "$resolved" 2>/dev/null || true)"
+      case "$file_desc" in
+        *[Tt]ext* | *[Ss]cript*) is_text=1 ;;
+      esac
+    elif [[ "$(head -c 2 "$resolved" 2>/dev/null || true)" == "#!" ]]; then
+      is_text=1
+    fi
+    if [[ "$is_text" -eq 1 ]]; then
+      if awk '
+        NR > 40 { exit 1 }
+        /(^|[[:space:];|&"'\''`\(])corepack([[:space:]]|\/|\.(m?js|cjs)|["'\'']|$)/ { found = 1; exit 0 }
+        END { exit !found }
+      ' "$resolved" 2>/dev/null; then
         return 1
       fi
-    elif [[ "$(head -c 2 "$resolved" 2>/dev/null || true)" == "#!" ]] \
-      && grep -qs corepack "$resolved" 2>/dev/null; then
-      return 1
     fi
   fi
   return 0
@@ -1025,10 +1055,10 @@ collect_fallback_pnpm_candidates() {
   fi
 }
 
-# When the primary offline probe hit uncached, version-error, or direct-binary
-# launcher drift, try installed mise or Homebrew pnpm binaries offline and
-# accept one only when its store ABI matches both the pinned version's expected
-# ABI and the resolved store generation. Never downloads or installs any tool.
+# When the primary offline probe hit uncached or version-error, try installed
+# mise or Homebrew pnpm binaries offline and accept one only when its store ABI
+# matches both the pinned version's expected ABI and the resolved store
+# generation. Never downloads or installs any tool.
 resolve_offline_fallback_pnpm() {
   local index="$1" repo="$2" expected_version="$3" primary_kind="$4" resolved_store="$5"
   local expected_abi resolved_canonical=""
@@ -1121,7 +1151,7 @@ resolve_offline_fallback_pnpm() {
       "$best_store" "$best_version" "$(date +%s)" "$best_bin" "$best_source" >"$outcome"
     return 0
   fi
-  if [[ -n "$incompatible_summary" && "$primary_kind" != "launcher-drift" ]]; then
+  if [[ -n "$incompatible_summary" ]]; then
     printf 'fallback-incompatible\t%s\t%s\t%s\n' \
       "$primary_kind" "$expected_abi" "$incompatible_summary" >"$outcome"
     return 0
@@ -1133,7 +1163,7 @@ resolve_offline_fallback_pnpm() {
 # Interpretation is per record, so records sharing a store context can share
 # this observation without sharing its conclusions.
 observe_store_selection() {
-  local index="$1" repo="$2" package_manager="$3" expected_version store version output diagnostic status=0 primary_bin
+  local index="$1" repo="$2" package_manager="$3" expected_version store version output diagnostic status=0
   local probe_errors="$discovery_work/$index.errors"
   local outcome="$discovery_work/$index.outcome"
   output="$discovery_work/$index.output"
@@ -1180,14 +1210,6 @@ observe_store_selection() {
   if [[ -z "$version" ]] || has_terminal_control "$version"; then
     printf 'bad-version\n' >"$outcome"
     return 0
-  fi
-  if [[ "$version" != "$expected_version" ]]; then
-    primary_bin="$(command -v pnpm 2>/dev/null || true)"
-    if [[ -n "$primary_bin" ]] && is_direct_pnpm_binary "$primary_bin"; then
-      if resolve_offline_fallback_pnpm "$index" "$repo" "$expected_version" "launcher-drift" "$store"; then
-        return 0
-      fi
-    fi
   fi
   printf 'ok\t%s\t%s\t%s\n' "$store" "$version" "$(date +%s)" >"$outcome"
 }
@@ -1469,6 +1491,7 @@ probe_miss_follower() {
   expected_version="${package_manager#pnpm@}"
   expected_version="${expected_version%%+*}"
   if resolve_offline_fallback_pnpm "$index" "$repo" "$expected_version" "uncached" ""; then
+    : >"$discovery_work/$index.probed"
     interpret_store_outcome "$index" "$repo" "$package_manager" "$index"
     : >"$discovery_work/$index.done"
     return 0
