@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# Scripted-clock regression tests for Homebrew terminal cancellation bounds.
+#
+# home/dot_local/share/groundwork/lib/brew-output.sh measures grace periods and
+# deadlines with whole-second `date +%s` stamps. An instant stamped S occurred
+# somewhere in [S, S+1), so an N-second bound has provably elapsed only when
+# the clock reads MORE than S + N. Each edge scenario holds the clock at S + 1
+# for a 1-second grace to prove the bound is never cut short on a second
+# boundary; the control scenario advances past S + 1 to prove real expiry still
+# fails closed with 125.
+#
+# Bash 3.2+ (Apple Bash at bootstrap). Run: /bin/bash scripts/test-brew-cancel-grace
+set -euo pipefail
+
+self_dir="$(cd "$(dirname "$0")" && pwd)"
+self="$self_dir/$(basename "$0")"
+brew_lib="$self_dir/../home/dot_local/share/groundwork/lib/brew-output.sh"
+scenarios="cancel-term-edge cancel-kill-edge cancel-kill-expired stop-child-edge pid-stopped-edge"
+
+wait_for() {
+  local path="$1" tries=0
+  while [[ ! -e "$path" ]]; do
+    tries=$((tries + 1))
+    [[ "$tries" -le 600 ]] || return 1
+    sleep 0.05
+  done
+}
+
+# Start one process in its own process group so gw_brew_cancel_group can signal
+# -$pgid without touching the test harness.
+spawn_group() {
+  local mode="$1" work="$2"
+  python3 - "$BASH" "$self" "$mode" "$work" <<'PY'
+import os
+import subprocess
+import sys
+
+proc = subprocess.Popen(
+    [sys.argv[1], sys.argv[2], "--leader", sys.argv[3], sys.argv[4]],
+    start_new_session=True,
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+print(proc.pid)
+PY
+}
+
+leader_main() {
+  local mode="$1" work="$2"
+  case "$mode" in
+    graceful-term)
+      trap 'sleep 0.3; : >"$work/graceful"; exit 0' TERM
+      : >"$work/ready"
+      wait_for "$work/never" || true
+      exit 3
+      ;;
+    term-ignoring)
+      trap '' TERM
+      : >"$work/ready"
+      wait_for "$work/drain" || true
+      sleep 0.3
+      exit 0
+      ;;
+    slow-exit)
+      : >"$work/ready"
+      wait_for "$work/drain" || true
+      sleep 0.3
+      exit 0
+      ;;
+    *)
+      echo "unknown leader mode: $mode" >&2
+      exit 64
+      ;;
+  esac
+}
+
+advance_to() {
+  printf '%s\n' "$1" >"$work/phase"
+  printf '0\n' >"$work/held"
+}
+
+hold() {
+  local value="$1" limit="$2" held
+  read -r held <"$work/held"
+  held=$((held + 1))
+  printf '%s\n' "$held" >"$work/held"
+  if [[ "$held" -gt "$limit" ]]; then
+    value=$((value + held - limit))
+  fi
+  printf '%s\n' "$value"
+}
+
+date() {
+  if [[ "$*" != "+%s" ]]; then
+    echo "scripted clock: unsupported date arguments: $*" >&2
+    return 64
+  fi
+  local phase frozen=200
+  read -r phase <"$work/phase"
+  case "$scenario" in
+    cancel-term-edge | stop-child-edge | pid-stopped-edge)
+      if [[ "$phase" -eq 0 ]]; then
+        advance_to 1
+        printf '1000\n'
+      else
+        if [[ "$scenario" == pid-stopped-edge ]]; then
+          : >"$work/drain"
+        fi
+        hold 1001 "$frozen"
+      fi
+      ;;
+    cancel-kill-edge | cancel-kill-expired)
+      case "$phase" in
+        0)
+          # Start of TERM grace.
+          advance_to 1
+          printf '1000\n'
+          ;;
+        1)
+          # Immediately expire TERM grace so KILL escalation runs.
+          advance_to 2
+          printf '1002\n'
+          ;;
+        2)
+          # Start of KILL grace.
+          advance_to 3
+          printf '1002\n'
+          ;;
+        *)
+          if [[ "$scenario" == cancel-kill-edge ]]; then
+            : >"$work/drain"
+            hold 1003 "$frozen"
+          else
+            hold 1004 1
+          fi
+          ;;
+      esac
+      ;;
+    *)
+      echo "scripted clock: unknown scenario: $scenario" >&2
+      return 64
+      ;;
+  esac
+}
+
+expect() {
+  if ! "$@"; then
+    echo "expectation failed: $*" >&2
+    return 1
+  fi
+}
+
+scenario_main() {
+  scenario="$1"
+  work="$2"
+  local pgid="" child="" status=0
+  advance_to 0
+  # shellcheck source=home/dot_local/share/groundwork/lib/brew-output.sh
+  source "$brew_lib"
+
+  case "$scenario" in
+    cancel-term-edge)
+      pgid="$(spawn_group graceful-term "$work")"
+      wait_for "$work/ready"
+      gw_brew_cancel_group "$pgid" 1 0.05 2>"$work/log" || status=$?
+      builtin kill -KILL -- "-$pgid" 2>/dev/null || true
+      expect [ "$status" -eq 0 ]
+      expect test -e "$work/graceful"
+      ;;
+    cancel-kill-edge)
+      pgid="$(spawn_group term-ignoring "$work")"
+      wait_for "$work/ready"
+      # Model a busy kernel that takes a fraction of a second to reap after
+      # SIGKILL: the group must receive its full 1s grace on the clock edge.
+      kill() {
+        [[ "${1:-}" != "-KILL" ]] || return 0
+        builtin kill "$@"
+      }
+      gw_brew_cancel_group "$pgid" 1 0.05 2>"$work/log" || status=$?
+      builtin kill -KILL -- "-$pgid" 2>/dev/null || true
+      expect [ "$status" -eq 0 ]
+      expect test ! -s "$work/log"
+      ;;
+    cancel-kill-expired)
+      pgid="$(spawn_group term-ignoring "$work")"
+      wait_for "$work/ready"
+      kill() {
+        [[ "${1:-}" != "-KILL" ]] || return 0
+        builtin kill "$@"
+      }
+      gw_brew_cancel_group "$pgid" 1 0.05 2>"$work/log" || status=$?
+      builtin kill -KILL -- "-$pgid" 2>/dev/null || true
+      expect [ "$status" -eq 125 ]
+      expect grep -qF "did not close after SIGKILL" "$work/log"
+      ;;
+    stop-child-edge)
+      "$BASH" "$self" --leader graceful-term "$work" >/dev/null 2>&1 &
+      child=$!
+      wait_for "$work/ready"
+      gw_brew_stop_child "$child" "$$" 1 0.05 2>"$work/log" || status=$?
+      builtin kill -KILL "$child" 2>/dev/null || true
+      wait "$child" 2>/dev/null || true
+      expect [ "$status" -eq 0 ]
+      expect test -e "$work/graceful"
+      ;;
+    pid-stopped-edge)
+      "$BASH" "$self" --leader slow-exit "$work" >/dev/null 2>&1 &
+      child=$!
+      wait_for "$work/ready"
+      gw_brew_pid_stopped "$child" 1 0.05 2>"$work/log" || status=$?
+      builtin kill -KILL "$child" 2>/dev/null || true
+      wait "$child" 2>/dev/null || true
+      expect [ "$status" -eq 0 ]
+      ;;
+    *)
+      echo "unknown scenario: $scenario" >&2
+      return 64
+      ;;
+  esac
+}
+
+case "${1:-}" in
+  --leader)
+    leader_main "$2" "$3"
+    ;;
+  --scenario)
+    scenario_main "$2" "$3"
+    exit
+    ;;
+  "") ;;
+  *)
+    echo "usage: $0" >&2
+    exit 64
+    ;;
+esac
+
+work_root="$(mktemp -d "${TMPDIR:-/tmp}/groundwork-brew-grace.XXXXXX")"
+trap 'rm -rf -- "$work_root"' EXIT
+failures=0
+for scenario in $scenarios; do
+  mkdir "$work_root/$scenario"
+  if "$BASH" "$self" --scenario "$scenario" "$work_root/$scenario" \
+    2>"$work_root/$scenario/assertions"; then
+    echo "ok: $scenario"
+  else
+    echo "FAIL: $scenario" >&2
+    sed 's/^/    /' "$work_root/$scenario/assertions" "$work_root/$scenario/log" >&2 || true
+    failures=$((failures + 1))
+  fi
+done
+if [[ "$failures" -ne 0 ]]; then
+  echo "test-brew-cancel-grace: $failures scenario(s) failed" >&2
+  exit 1
+fi
+echo "test-brew-cancel-grace: all scenarios passed"

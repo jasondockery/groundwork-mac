@@ -1261,6 +1261,7 @@ validate_static_foundation() {
   python3 -B tests/test_commit_identity_guard.py
   python3 -B tests/test_core_pin.py
   python3 -B tests/test_ci_install_linux_tools.py
+  python3 -B tests/test_syncthing_obsidian.py
 
   local canonical_rows canonical_expected canonical_observed
 
@@ -10570,6 +10571,8 @@ EOF
   # bound starts, so a deadline or grace measured with -ge ends early every run.
   /bin/bash scripts/test-maintenance-runner \
     || fail "the shared bounded runner ended a declared deadline or grace early"
+  /bin/bash scripts/test-brew-cancel-grace \
+    || fail "the Homebrew cancellation grace ended early on a whole-second clock boundary"
   /bin/bash scripts/test-mas-auth-deadline \
     || fail "Mac App Store authorization ended a 1s deadline on the clock boundary"
 
@@ -14037,8 +14040,7 @@ SH
       fail "tmux fixture pane never printed $sentinel"
     }
     copylast_window() { # start a scenario script as a pane's only process
-      tmux -L "$copylast_socket" new-window -c "$copylast_dir" "$copylast_dir/$1"
-      tmux -L "$copylast_socket" display-message -p '#{pane_id}'
+      tmux -L "$copylast_socket" new-window -P -F '#{pane_id}' -c "$copylast_dir" "$copylast_dir/$1"
     }
     # Each scenario script is the pane's only process and prints OSC 133 prompt
     # marks exactly where a shell with integration would, so no interactive
@@ -14051,7 +14053,7 @@ mark; printf '~/demo $ cat trap.txt\n'
 printf ' 󰀵  …/groundwork ❯ rm -rf fake-prompt-in-output\n'
 printf 'badge 󰀵 in output text\n'
 printf 'READY-A\n'
-mark; printf '~/demo $ '
+mark; printf '~/demo $ READY-A-IDLE\n'
 sleep 300
 SH
     # Same history, but the newest mark is a command still producing output —
@@ -14072,7 +14074,7 @@ SH
     cat >"$copylast_dir/scenario-fresh.sh" <<'SH'
 #!/bin/sh
 printf 'READY-C\n'
-printf '\033]133;A\033\\'; printf '~/demo $ '
+printf '\033]133;A\033\\'; printf '~/demo $ READY-C-IDLE\n'
 sleep 300
 SH
     cat >"$copylast_dir/scenario-nomarks.sh" <<'SH'
@@ -14118,13 +14120,16 @@ EOF
     # idle prompt; hostile prompt-looking text and OS badge glyphs inside the
     # output are copied through, never treated as block boundaries.
     completed_pane="$(tmux -L "$copylast_socket" display-message -p '#{pane_id}')"
-    copylast_wait "$completed_pane" 'READY-A'
+    copylast_wait "$completed_pane" 'READY-A-IDLE'
     # Pre-existing paste buffers must survive: the helper reads and deletes its
     # own selection buffer, never one the user put there.
     tmux -L "$copylast_socket" set-buffer 'USER-BUFFER-ONE'
     tmux -L "$copylast_socket" set-buffer 'USER-BUFFER-TWO'
     run_copylast "$completed_pane" >"$copylast_dir/msg-a" 2>&1 \
-      || fail "tmux-copy-last failed on a pane with a completed command"
+      || {
+        sed 's/^/    /' "$copylast_dir/msg-a" >&2 || true
+        fail "tmux-copy-last failed on a pane with a completed command"
+      }
     copylast_all="$(tmux -L "$copylast_socket" list-buffers -F '#{buffer_sample}')"
     grep -qF 'USER-BUFFER-ONE' <<<"$copylast_all" \
       || fail "tmux-copy-last destroyed a pre-existing user paste buffer"
@@ -14146,12 +14151,15 @@ EOF
     running_pane="$(copylast_window scenario-running.sh)"
     copylast_wait "$running_pane" 'READY-B'
     run_copylast "$running_pane" >"$copylast_dir/msg-b" 2>&1 \
-      || fail "tmux-copy-last failed on a pane with a running command"
+      || {
+        sed 's/^/    /' "$copylast_dir/msg-b" >&2 || true
+        fail "tmux-copy-last failed on a pane with a running command"
+      }
     tmux -L "$copylast_socket" save-buffer -b groundwork-copy-last - >"$copylast_dir/buffer-b"
     diff -u "$copylast_dir/expected-block" <(tail -n +2 "$copylast_dir/buffer-b")
     # A pane whose only mark is the idle prompt has no completed command.
     fresh_pane="$(copylast_window scenario-fresh.sh)"
-    copylast_wait "$fresh_pane" 'READY-C'
+    copylast_wait "$fresh_pane" 'READY-C-IDLE'
     if run_copylast "$fresh_pane" >"$copylast_dir/msg-c" 2>&1; then
       fail "tmux-copy-last selected something in a pane with no completed command"
     fi
@@ -14171,7 +14179,10 @@ EOF
     # shell integration sequence that closes the command block.
     copylast_wait "$huge_pane" 'READY-E-IDLE'
     run_copylast "$huge_pane" >"$copylast_dir/msg-e" 2>&1 \
-      || fail "tmux-copy-last failed on oversized output"
+      || {
+        sed 's/^/    /' "$copylast_dir/msg-e" >&2 || true
+        fail "tmux-copy-last failed on oversized output"
+      }
     tmux -L "$copylast_socket" save-buffer -b groundwork-copy-last - >"$copylast_dir/buffer-e"
     grep -qF '[tmux-copy-last: truncated' "$copylast_dir/buffer-e"
     # The cap covers the FINAL payload — header and truncation notice included —
@@ -14197,8 +14208,11 @@ EOF
     # 8192, not a hair above the header: a CI checkout path is long, and a cap the
     # header alone cannot fit is a correct REFUSAL, not a bug — testing that here
     # would only assert the runner's path length.
-    GROUNDWORK_COPY_MAX_BYTES=8192 run_copylast "$huge_pane" >/dev/null 2>&1 \
-      || fail "tmux-copy-last failed under a tight byte budget"
+    GROUNDWORK_COPY_MAX_BYTES=8192 run_copylast "$huge_pane" >"$copylast_dir/msg-tiny" 2>&1 \
+      || {
+        sed 's/^/    /' "$copylast_dir/msg-tiny" >&2 || true
+        fail "tmux-copy-last failed under a tight byte budget"
+      }
     tmux -L "$copylast_socket" save-buffer -b groundwork-copy-last - >"$copylast_dir/buffer-tiny"
     tiny_bytes="$(wc -c <"$copylast_dir/buffer-tiny" | tr -d ' ')"
     ((tiny_bytes <= 8192)) || fail "tmux-copy-last ignored a tight byte cap ($tiny_bytes bytes)"
@@ -14219,16 +14233,18 @@ while [ "$i" -lt 400 ]; do
   i=$((i + 1))
 done
 printf 'READY-U\n'
-printf '\033]133;A\033\\'; printf '\n~/demo $ '
+printf '\033]133;A\033\\'; printf '\n~/demo $ READY-U-IDLE\n'
 sleep 300
 SH
     chmod +x "$copylast_dir/scenario-utf8.sh"
-    tmux -L "$copylast_socket" new-window -c "$copylast_dir/ünïcode 🚀" \
-      "$copylast_dir/scenario-utf8.sh"
-    utf8_pane="$(tmux -L "$copylast_socket" display-message -p '#{pane_id}')"
-    copylast_wait "$utf8_pane" 'READY-U'
-    GROUNDWORK_COPY_MAX_BYTES=4096 run_copylast "$utf8_pane" >/dev/null 2>&1 \
-      || fail "tmux-copy-last failed on multibyte output"
+    utf8_pane="$(tmux -L "$copylast_socket" new-window -P -F '#{pane_id}' -c "$copylast_dir/ünïcode 🚀" \
+      "$copylast_dir/scenario-utf8.sh")"
+    copylast_wait "$utf8_pane" 'READY-U-IDLE'
+    GROUNDWORK_COPY_MAX_BYTES=4096 run_copylast "$utf8_pane" >"$copylast_dir/msg-utf8" 2>&1 \
+      || {
+        sed 's/^/    /' "$copylast_dir/msg-utf8" >&2 || true
+        fail "tmux-copy-last failed on multibyte output"
+      }
     tmux -L "$copylast_socket" save-buffer -b groundwork-copy-last - >"$copylast_dir/buffer-utf8"
     utf8_bytes="$(wc -c <"$copylast_dir/buffer-utf8" | tr -d ' ')"
     ((utf8_bytes <= 4096)) \
@@ -18886,8 +18902,12 @@ PY
   done
   # The GitHub token reaches the apply only as a BuildKit secret env, never as
   # an ARG, ENV, or copied file, so it cannot enter image history or a layer.
-  dockerfile_apply='RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN chezmoi --source /opt/groundwork apply'
+  # Throwaway download caches are removed in the same layer so image export and
+  # GHA cache do not carry gigabytes of already-extracted archives.
+  # shellcheck disable=SC2016 # Dockerfile expands $HOME inside the container build.
+  dockerfile_apply='RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN chezmoi --source /opt/groundwork apply && rm -rf "$HOME/.cache/Homebrew" "$HOME/.cache/mise" && sudo rm -rf /var/lib/apt/lists/*'
   grep -qxF "$dockerfile_apply" Dockerfile
+  grep -qF "type=gha,mode=max,compression=zstd,force-compression=true" .github/workflows/ci.yml
   assert_no_matches "Dockerfile must pass GitHub tokens only as BuildKit secrets" \
     rg -n -i '^[[:space:]]*(ARG|ENV)[[:space:]].*(GITHUB_TOKEN|GH_TOKEN)|build-args?:.*TOKEN|--build-arg[ =][^ ]*TOKEN' \
     Dockerfile .github/workflows
