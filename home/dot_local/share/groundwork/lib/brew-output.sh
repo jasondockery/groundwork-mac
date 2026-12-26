@@ -328,13 +328,22 @@ gw_brew_report_formula_dependents() {
 #   token  eligible|auto-check|latest-check|consent|current|review|vendor-covered|deprecated|disabled  reason  installed  available  app-bundles
 gw_brew_classify_cask_metadata() {
   local metadata_file="$1" expected_tokens_file="$2" vendor_policy_file="$3"
-  local classification_file="$4"
+  local classification_file="$4" applications_dir="${5:-}"
   local validation_errors="" validation_status=0 validation_line=""
 
   if [[ ! -r "$metadata_file" || ! -r "$expected_tokens_file" ||
     ! -r "$vendor_policy_file" ]]; then
     echo "Groundwork: Homebrew cask metadata inputs are missing." >&2
     return 1
+  fi
+  if [[ -n "$applications_dir" ]]; then
+    if [[ ! "$applications_dir" =~ ^/[^[:cntrl:]]+$ ||
+      "$applications_dir" == */../* || "$applications_dir" == */.. ||
+      "$applications_dir" == *//* || -L "$applications_dir" ||
+      ! -d "$applications_dir" ]]; then
+      echo "Groundwork: Homebrew cask applications directory is invalid: $applications_dir" >&2
+      return 1
+    fi
   fi
   if ! command -v jq >/dev/null 2>&1; then
     echo "Groundwork: jq is required to classify Homebrew casks safely." >&2
@@ -477,6 +486,41 @@ gw_brew_classify_cask_metadata() {
     rm -f -- "$classification_file"
     echo "Groundwork: Homebrew cask classification failed; no cask upgrade was attempted." >&2
     return 1
+  fi
+
+  if [[ -n "$applications_dir" ]]; then
+    local apps_checked_file="${classification_file}.apps.$$"
+    local cask_token cask_disposition cask_reason cask_installed cask_available cask_apps
+    local app_name app_missing
+    local cask_app_names=()
+    : >"$apps_checked_file"
+    while IFS=$'\t' read -r cask_token cask_disposition cask_reason \
+      cask_installed cask_available cask_apps; do
+      [[ -n "$cask_token" ]] || continue
+      if [[ "$cask_installed" != "null" && -n "$cask_apps" ]]; then
+        app_missing=0
+        IFS='|' read -r -a cask_app_names <<<"$cask_apps"
+        for app_name in "${cask_app_names[@]}"; do
+          if [[ ! -d "$applications_dir/$app_name" ]]; then
+            app_missing=1
+            break
+          fi
+        done
+        if [[ "$app_missing" -eq 1 ]]; then
+          cask_disposition="review"
+          cask_reason="broken-caskroom"
+        fi
+      fi
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$cask_token" "$cask_disposition" "$cask_reason" \
+        "$cask_installed" "$cask_available" "$cask_apps" \
+        >>"$apps_checked_file"
+    done <"$classification_file"
+    if ! mv -f -- "$apps_checked_file" "$classification_file"; then
+      rm -f -- "$apps_checked_file" "$classification_file"
+      echo "Groundwork: Homebrew cask classification failed while recording app bundle checks." >&2
+      return 1
+    fi
   fi
 }
 

@@ -2320,6 +2320,52 @@ EOF
   grep -qx $'ordinary-outdated\teligible\tordinary\t1.0\t1.1\t' \
     "$brew_output_fixture/installed-null.tsv" \
     || fail "an unrelated outdated cask was not kept eligible alongside an installed: null cask"
+
+  # A cask whose declared .app bundle is missing from /Applications has a broken
+  # Caskroom entry and must be classified as review/broken-caskroom instead of
+  # entering consent or current lanes, while casks with present .app bundles or
+  # no .app artifacts keep their normal classification.
+  mkdir -p "$brew_output_fixture/apps-check/Present.app"
+  missing_app_dir="$(cd "$brew_output_fixture/apps-check" && pwd -P)"
+  cat >"$brew_output_fixture/missing-app-meta.json" <<'EOF'
+{
+  "formulae": [],
+  "casks": [
+    {"token":"discord","installed":"0.0.422","version":"0.0.429","sha256":"sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Discord.app"]},{"uninstall":[{"launchctl":["com.hnc.Discord"]}]}]},
+    {"token":"present-priv","installed":"1.0","version":"1.1","sha256":"sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Present.app"]},{"uninstall":[{"launchctl":["com.example.present"]}]}]},
+    {"token":"current-missing","installed":"2.0","version":"2.0","sha256":"sha","auto_updates":false,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Missing.app"]}]},
+    {"token":"cli-only","installed":"1.0","version":"1.1","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[]}
+  ]
+}
+EOF
+  printf '%s\n' discord present-priv current-missing cli-only >"$brew_output_fixture/missing-app-expected"
+  gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/missing-app-meta.json" \
+    "$brew_output_fixture/missing-app-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/missing-app.tsv" \
+    "$missing_app_dir" \
+    || fail "cask classification with applications_dir failed"
+  grep -qx $'discord\treview\tbroken-caskroom\t0.0.422\t0.0.429\tDiscord.app' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a privileged cask missing its .app bundle was not classified as review/broken-caskroom"
+  grep -qx $'present-priv\tconsent\tself-updating+privileged-replacement\t1.0\t1.1\tPresent.app' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a privileged cask with a present .app bundle lost its consent classification"
+  grep -qx $'current-missing\treview\tbroken-caskroom\t2.0\t2.0\tMissing.app' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a current cask missing its .app bundle was not classified as review/broken-caskroom"
+  grep -qx $'cli-only\teligible\tordinary\t1.0\t1.1\t' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a cask with no .app artifacts was affected by the missing-app check"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/missing-app-meta.json" \
+    "$brew_output_fixture/missing-app-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/missing-app-bad-dir.tsv" \
+    "relative/Applications" >/dev/null 2>&1; then
+    fail "a relative applications_dir was accepted by gw_brew_classify_cask_metadata"
+  fi
   printf '%s\n' ordinary-outdated >"$brew_output_fixture/cask-wrong-set"
   if gw_brew_classify_cask_metadata \
     "$brew_output_fixture/cask-metadata.json" \
@@ -3506,6 +3552,9 @@ case "${1:-}" in
       case "$token" in
         docker-desktop)
           printf '%s' '{"token":"docker-desktop","installed":"4.85.0,235549","version":"4.86.0,236216","sha256":"fixture-sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"uninstall":[{"launchctl":["com.docker.helper"],"delete":["/Library/PrivilegedHelperTools/com.docker.vmnetd"]}]}]}'
+          ;;
+        discord)
+          printf '%s' '{"token":"discord","installed":"0.0.422","version":"0.0.429","sha256":"fixture-sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Discord.app"]},{"uninstall":[{"launchctl":["com.hnc.Discord"],"delete":["/Library/PrivilegedHelperTools/com.hnc.Discord"]}]}]}'
           ;;
         chatgpt)
           printf '%s' '{"token":"chatgpt","installed":"1.0.0","version":"1.1.0","sha256":"fixture-sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["ChatGPT.app"]},{"uninstall":[{"quit":["com.openai.codex"]}]}]}'
@@ -4986,11 +5035,26 @@ EOF
   # expensive self-updating and version-latest lanes. Multiple apps must enter
   # one exact-token command; a current self-updating app must stay out, while
   # no-checksum and deprecated casks remain visible review outcomes.
+  dynamic_apps="$update_all_fixture/DynamicApplications"
+  mkdir -p \
+    "$dynamic_apps/ChatGPT.app" \
+    "$dynamic_apps/Cursor.app" \
+    "$dynamic_apps/Claude.app" \
+    "$dynamic_apps/Obsidian.app" \
+    "$dynamic_apps/Self Current.app" \
+    "$dynamic_apps/Brave Browser.app" \
+    "$dynamic_apps/Google Chrome.app" \
+    "$dynamic_apps/Google Chrome Beta.app" \
+    "$dynamic_apps/Unknown Vendor.app" \
+    "$dynamic_apps/Disabled.app" \
+    "$dynamic_apps/Codex.app"
+  dynamic_apps="$(cd "$dynamic_apps" && pwd -P)"
   rm -f "$update_all_stamp"
   : >"$update_all_log"
   dynamic_exit=0
   HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
     NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    GROUNDWORK_APPLICATIONS_DIR="$dynamic_apps" \
     BREW_CASKS='ghostty chatgpt cursor claude obsidian self-current brave-browser google-chrome google-chrome@beta unknown-vendor disabled-cask latest-cask codex-app' \
     BREW_AUTO_OUTDATED='chatgpt cursor claude obsidian' \
     BREW_LATEST_OUTDATED='latest-cask' \
@@ -5072,8 +5136,9 @@ EOF
   : >"$update_all_log"
   HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
     NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    GROUNDWORK_APPLICATIONS_DIR="$dynamic_apps" \
     BREW_CASKS='ghostty chatgpt cursor' BREW_AUTO_OUTDATED='chatgpt cursor' \
-    BREW_RUNNING_COMMANDS="$GROUNDWORK_APPLICATIONS_DIR/Cursor.app/Contents/MacOS/Cursor --reuse-window" \
+    BREW_RUNNING_COMMANDS="$dynamic_apps/Cursor.app/Contents/MacOS/Cursor --reuse-window" \
     FAKE_PLATFORM=darwin "$update_all_fixture/darwin-runner" \
     >"$update_all_fixture/darwin-running-cask-default" 2>&1 \
     || fail "the default app-quit invocation failed"
@@ -5088,14 +5153,15 @@ EOF
   : >"$update_all_log"
   HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
     NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    GROUNDWORK_APPLICATIONS_DIR="$dynamic_apps" \
     BREW_CASKS='ghostty chatgpt cursor' BREW_AUTO_OUTDATED='chatgpt cursor' \
-    BREW_RUNNING_COMMANDS="$GROUNDWORK_APPLICATIONS_DIR/Cursor.app/Contents/MacOS/Cursor --reuse-window" \
+    BREW_RUNNING_COMMANDS="$dynamic_apps/Cursor.app/Contents/MacOS/Cursor --reuse-window" \
     BREW_PS_TRACE_FILE="$update_all_fixture/running-cask-ps.trace" \
     FAKE_PLATFORM=darwin "$update_all_fixture/darwin-runner" --no-app-quit \
     >"$update_all_fixture/darwin-running-cask" 2>&1 \
     || fail "deferring one running cask failed the otherwise safe update"
   diff -u <(printf '%s\n%s\n' 'args=-axo command=' \
-    "running=$GROUNDWORK_APPLICATIONS_DIR/Cursor.app/Contents/MacOS/Cursor --reuse-window") \
+    "running=$dynamic_apps/Cursor.app/Contents/MacOS/Cursor --reuse-window") \
     "$update_all_fixture/running-cask-ps.trace" \
     || fail "the running-cask fixture did not exercise the production ps snapshot seam"
   grep -qxF \
@@ -6860,7 +6926,7 @@ EOF
   : >"$update_all_log"
   HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
     NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
-    BREW_CASKS='ghostty docker-desktop' \
+    BREW_CASKS='ghostty docker-desktop' BREW_AUTO_OUTDATED='docker-desktop' \
     FAKE_PLATFORM=darwin "$update_all_fixture/darwin-runner" \
     >"$update_all_fixture/darwin-privileged-cask-review" 2>&1 \
     || fail "a review-only privileged cask failed the otherwise safe update"
@@ -6969,6 +7035,111 @@ EOF
   assert_not_contains 'brew upgrade .*docker-desktop' "$update_all_log" \
     "an unrecognized answer was treated as consent"
 
+  # Homebrew 7 regression (#191): a self-updating+privileged-replacement cask
+  # whose .app bundle is missing from /Applications must be reported as
+  # broken-caskroom with repair/removal hints and must never prompt [y/N] or
+  # record Owner-authorized.
+  discord_missing_apps="$update_all_fixture/DiscordMissingApps"
+  mkdir -p "$discord_missing_apps"
+  discord_missing_apps="$(cd "$discord_missing_apps" && pwd -P)"
+  rm -f "$update_all_stamp"
+  : >"$update_all_log"
+  if ! run_fixture_pty "$update_all_fixture/darwin-discord-missing-app" \
+    "$update_all_fixture/pty-consent-yes" env \
+    HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
+    NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    GROUNDWORK_APPLICATIONS_DIR="$discord_missing_apps" \
+    BREW_FORMULAE='' BREW_CASKS='discord' BREW_AUTO_OUTDATED='' \
+    FAKE_PLATFORM=darwin "$update_all_fixture/darwin-runner"; then
+    cat "$update_all_fixture/darwin-discord-missing-app" >&2
+    fail "a missing .app bundle on a privileged cask failed the update"
+  fi
+  grep -qF "Groundwork review: discord has a broken Caskroom entry (app bundle missing from $discord_missing_apps; 0.0.422 installed, 0.0.429 available in Homebrew) and was skipped." \
+    "$update_all_fixture/darwin-discord-missing-app" \
+    || fail "missing .app bundle was not reported as broken-caskroom"
+  grep -qF 'brew reinstall --cask discord' \
+    "$update_all_fixture/darwin-discord-missing-app" \
+    || fail "missing .app bundle omitted brew reinstall guidance"
+  grep -qF 'brew uninstall --cask --force discord' \
+    "$update_all_fixture/darwin-discord-missing-app" \
+    || fail "missing .app bundle omitted brew uninstall --force guidance"
+  assert_not_contains 'Upgrade these apps now' \
+    "$update_all_fixture/darwin-discord-missing-app" \
+    "missing .app bundle still prompted [y/N] for privileged consent"
+  grep -qF 'Owner-authorized        0 privileged cask(s) you approved this run' \
+    "$update_all_fixture/darwin-discord-missing-app" \
+    || fail "missing .app bundle recorded an owner-authorized count"
+  grep -qF 'Homebrew casks          1 unresolved/privileged item(s) named above' \
+    "$update_all_fixture/darwin-discord-missing-app" \
+    || fail "missing .app bundle was not counted in Homebrew cask review"
+  grep -qF 'SUCCESS · 1 OWNER-REVIEW ITEM(S)' \
+    "$update_all_fixture/darwin-discord-missing-app" \
+    || fail "missing .app bundle was not summarized as owner review"
+  assert_not_contains '^brew upgrade .*discord' "$update_all_log" \
+    "missing .app bundle entered brew upgrade"
+
+  # Homebrew 7 regression (#191): when the .app bundle exists and already
+  # self-updated in place (Caskroom 0.0.422 != 0.0.429, but brew outdated
+  # --cask --greedy-auto-updates returns empty), update-all must not prompt
+  # [y/N] or record Owner-authorized, and must count the cask as Current.
+  discord_present_apps="$update_all_fixture/DiscordPresentApps"
+  mkdir -p "$discord_present_apps/Discord.app"
+  discord_present_apps="$(cd "$discord_present_apps" && pwd -P)"
+  rm -f "$update_all_stamp"
+  : >"$update_all_log"
+  if ! run_fixture_pty "$update_all_fixture/darwin-discord-self-updated" \
+    "$update_all_fixture/pty-consent-yes" env \
+    HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
+    NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    GROUNDWORK_APPLICATIONS_DIR="$discord_present_apps" \
+    BREW_FORMULAE='' BREW_CASKS='discord' BREW_AUTO_OUTDATED='' \
+    FAKE_PLATFORM=darwin "$update_all_fixture/darwin-runner"; then
+    cat "$update_all_fixture/darwin-discord-self-updated" >&2
+    fail "a self-updated-in-place privileged cask failed the update"
+  fi
+  assert_not_contains 'Upgrade these apps now' \
+    "$update_all_fixture/darwin-discord-self-updated" \
+    "a self-updated-in-place privileged cask prompted [y/N]"
+  assert_not_contains 'broken Caskroom|unresolved/privileged item' \
+    "$update_all_fixture/darwin-discord-self-updated" \
+    "a self-updated-in-place privileged cask produced review noise"
+  grep -qF 'Owner-authorized        0 privileged cask(s) you approved this run' \
+    "$update_all_fixture/darwin-discord-self-updated" \
+    || fail "a self-updated-in-place privileged cask recorded an owner-authorized count"
+  grep -qF 'Current                 1' \
+    "$update_all_fixture/darwin-discord-self-updated" \
+    || fail "a self-updated-in-place privileged cask was not counted as current"
+  assert_not_contains '^brew upgrade .*discord' "$update_all_log" \
+    "a self-updated-in-place privileged cask entered brew upgrade"
+
+  # Contrast: when the .app bundle exists AND Homebrew does report it outdated
+  # under --greedy-auto-updates, consent is still offered and authorized runs
+  # upgrade it.
+  rm -f "$update_all_stamp"
+  : >"$update_all_log"
+  if ! run_fixture_pty "$update_all_fixture/darwin-discord-outdated-consent" \
+    "$update_all_fixture/pty-consent-yes" env \
+    HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
+    NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    GROUNDWORK_APPLICATIONS_DIR="$discord_present_apps" \
+    BREW_FORMULAE='' BREW_CASKS='discord' BREW_AUTO_OUTDATED='discord' \
+    FAKE_PLATFORM=darwin "$update_all_fixture/darwin-runner"; then
+    cat "$update_all_fixture/darwin-discord-outdated-consent" >&2
+    fail "a genuinely outdated self-updating privileged cask failed consent upgrade"
+  fi
+  grep -qF 'Upgrade these apps now? [y/N]' \
+    "$update_all_fixture/darwin-discord-outdated-consent" \
+    || fail "a genuinely outdated self-updating privileged cask was not offered for consent"
+  grep -qF 'discord 0.0.422 -> 0.0.429 (self-updating+privileged-replacement)' \
+    "$update_all_fixture/darwin-discord-outdated-consent" \
+    || fail "a genuinely outdated self-updating privileged cask omitted its version summary"
+  grep -qF 'Owner-authorized        1 privileged cask(s) you approved this run' \
+    "$update_all_fixture/darwin-discord-outdated-consent" \
+    || fail "a genuinely outdated self-updating privileged cask did not record owner authorization"
+  grep -qF 'brew upgrade --cask --require-sha --greedy-auto-updates discord' \
+    "$update_all_log" \
+    || fail "a genuinely outdated self-updating privileged cask did not run brew upgrade"
+
   mv "$update_all_fixture/Brewfile.before-privileged-cask" \
     "$update_all_home/.config/homebrew/Brewfile"
 
@@ -7052,6 +7223,7 @@ EOF
   : >"$update_all_log"
   HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
     NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    GROUNDWORK_APPLICATIONS_DIR="$dynamic_apps" \
     FAKE_PLATFORM=darwin BREW_FORMULA_OUTDATED="" BREW_CASKS="self-current" \
     "$update_all_fixture/darwin-runner" \
     >"$update_all_fixture/darwin-no-upgrade-log" 2>&1 \
