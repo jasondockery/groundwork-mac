@@ -22,10 +22,11 @@ Do not use a skill for general preferences such as code style, safety rules, com
 `SKILL.md` is the single source for what a skill does, when it should trigger, and how an agent should run it.
 
 Some skills may include tool-specific metadata such as `agents/openai.yaml`.
-Compass-managed metadata stays byte-identical to its receipt. For a
-Groundwork-owned skill, that file is optional Codex UI chrome only: keep it
-limited to `interface.display_name`, and put descriptions, prompts, invocation
-guidance, and procedure steps in `SKILL.md` so every tool sees them.
+Compass-managed metadata stays byte-identical to its lock
+(`.compass/compass.lock.json`). For a Groundwork-owned skill, that file is
+optional Codex UI chrome only: keep it limited to `interface.display_name`, and
+put descriptions, prompts, invocation guidance, and procedure steps in
+`SKILL.md` so every tool sees them.
 
 Do not hand-edit `.agents/skills/` or `.claude/skills/`, and do not recreate
 `.codex/skills/`. Those discovery paths hold thin generated adapters (projected

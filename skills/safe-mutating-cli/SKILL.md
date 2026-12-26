@@ -14,8 +14,8 @@ applied, installed, or deleted has failed even if it then exits nonzero. The
 user cannot undo what already happened.
 
 This skill covers argument handling, consent, and honest reporting. Timeouts,
-cancellation, and progress belong to `AGENTS.md` → "Operations are bounded and
-observable"; do not restate them here.
+cancellation, and progress belong to `.compass/COMPASS.md`, `skills/runtime-and-cli`,
+and `specs/bounded-operations.md`; do not restate them here.
 
 ## Contract
 
