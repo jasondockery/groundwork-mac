@@ -194,8 +194,10 @@ wider.
   `trusted_pnpm_store_root` entry in `repos.conf` or its local overlay. The
   configured root must be absolute after supported home expansion, so its
   meaning cannot change with the launch directory, and the selected store must
-  be one direct `v<major>` child. Different majors
-  selecting one canonical store make it review-only. Same-major selectors
+  be one direct `v<major>` child. Selectors with incompatible store ABIs
+  (for example `v10` and `v11`) targeting one canonical store make it
+  review-only, while CLI majors that intentionally share a store ABI (such as
+  `pnpm` 11 and 12 sharing `v11`) remain compatible. Compatible selectors
   deterministically use the highest exact pin and the report lists all
   repositories sharing that store. Immediately before mutation, Groundwork
   passes the accepted parent explicitly with `pnpm --store-dir`; repository

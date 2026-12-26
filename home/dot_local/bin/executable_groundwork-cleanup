@@ -1380,16 +1380,38 @@ select_representative() {
 }
 
 finalize_store_group() {
-  local store majors major_count representative repo version source selector_count details trusted_summary store_base
+  local store majors major_count store_versions store_version_count store_generation
+  local representative repo version source selector_count details trusted_summary store_base
   [[ -s "$group_records" ]] || return 0
   store="$(awk -F'\t' 'NR == 1 {print $1}' "$group_records")"
-  majors="$(awk -F'\t' '{split($3, v, "."); print v[1]}' "$group_records" | sort -u | paste -sd, -)"
+  majors="$(awk -F'\t' '{split($3, v, "."); print v[1]}' "$group_records" | sort -n -u | paste -sd, -)"
   major_count="$(awk -F, '{print NF}' <<<"$majors")"
+  # pnpm 11 and 12 intentionally share the v11 store ABI (and 3..9 shared v3).
+  # Unknown future majors default to v<major> so unverified cross-major sharing
+  # still fails closed.
+  store_versions="$(awk -F'\t' '
+    {
+      split($3, v, ".")
+      m = v[1] + 0
+      if (m >= 3 && m <= 9) print "v3"
+      else if (m == 10) print "v10"
+      else if (m == 11 || m == 12) print "v11"
+      else print "v" v[1]
+    }
+  ' "$group_records" | sort -u | paste -sd, -)"
+  store_version_count="$(awk -F, '{print NF}' <<<"$store_versions")"
+  store_generation="$(basename "$store")"
   selector_count="$(awk 'END {print NR + 0}' "$group_records")"
   details="$(awk -F'\t' '{printf "%s%s (%s)", (NR == 1 ? "" : "; "), $2, $3}' "$group_records")"
   if [[ "$major_count" -gt 1 ]]; then
-    append_review "$store" "conflicting pnpm majors ($majors) select this store: $details; automatic prune refused"
-    return 0
+    if [[ "$store_version_count" -gt 1 ]]; then
+      append_review "$store" "conflicting pnpm store versions ($store_versions) from majors ($majors) select this store: $details; automatic prune refused"
+      return 0
+    fi
+    if [[ "$store_generation" != "$store_versions" ]]; then
+      append_review "$store" "conflicting pnpm majors ($majors) select store $store_generation (expected shared store $store_versions): $details; automatic prune refused"
+      return 0
+    fi
   fi
   if ! store_base="$(trusted_store_base "$store")"; then
     trusted_summary="$(printf '%s; ' "${trusted_store_roots[@]}")"

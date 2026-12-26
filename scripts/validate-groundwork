@@ -9510,6 +9510,10 @@ case "\$PWD" in
     version=10.1.0
     store="$cleanup_fixture/stores/v11"
     ;;
+  */repo-shared-v11)
+    version=12.1.0
+    store="$cleanup_fixture/stores/v11"
+    ;;
   */false-marker)
     printf 'false marker queried\n' >>"\$GROUNDWORK_TEST_LOG"
     version=13.0.0
@@ -9529,7 +9533,10 @@ case "\$PWD" in
     ;;
 esac
 if [[ -n "\$explicit_store_base" && "\$version" != "unavailable" ]]; then
-  store="\$explicit_store_base/v\${version%%.*}"
+  case "\${version%%.*}" in
+    11 | 12) store="\$explicit_store_base/v11" ;;
+    *) store="\$explicit_store_base/v\${version%%.*}" ;;
+  esac
 fi
 if [[ "\${1:-}" == "--version" ]]; then
   [[ "\${PNPM_VERSION_OBSERVE_STATUS:-0}" == "0" ]] || exit "\$PNPM_VERSION_OBSERVE_STATUS"
@@ -10034,20 +10041,45 @@ EOF
   rm -f "$cleanup_home/.local/state/groundwork/update-all-pending/mac-app-store" \
     "$cleanup_home/.local/state/groundwork/update-all-pending/homebrew-upgrade"
 
-  # One canonical store selected by different pnpm majors is review-only. The
-  # unrelated trusted v10 store remains eligible.
+  # pnpm 11 and 12 intentionally share the v11 store ABI, so mixed 11/12
+  # repositories selecting v11 remain eligible for automatic maintenance and
+  # deterministically use the highest exact pin.
+  mkdir -p "$cleanup_code/repo-shared-v11"
+  git -C "$cleanup_code/repo-shared-v11" init -q
+  printf '{"packageManager":"pnpm@12.1.0"}\n' >"$cleanup_code/repo-shared-v11/package.json"
+  env "${cleanup_env[@]}" "$cleanup_command" >"$cleanup_fixture/shared-v11"
+  assert_not_contains 'conflicting pnpm' "$cleanup_fixture/shared-v11" \
+    "compatible pnpm 11 and 12 selectors sharing v11 were refused as conflicting"
+  grep -qF 'Automatic candidates: 2' "$cleanup_fixture/shared-v11" \
+    || fail "compatible pnpm 11 and 12 selectors sharing v11 must remain an automatic candidate"
+  grep -qF "Representative: $cleanup_code/repo-shared-v11" "$cleanup_fixture/shared-v11" \
+    || fail "compatible pnpm 11 and 12 selectors must choose the highest exact pin deterministically"
+  grep -qF "Also selected by: $cleanup_code/repo-b (pnpm 11.2.0)" "$cleanup_fixture/shared-v11" \
+    || fail "the report must list pnpm 11 repositories sharing v11 with pnpm 12"
+  : >"$cleanup_log"
+  env "${cleanup_env[@]}" "$cleanup_command" --yes --force >/dev/null
+  [[ "$(grep -c '^pnpm store prune' "$cleanup_log")" -eq 2 ]] \
+    || fail "compatible pnpm 11 and 12 selectors sharing v11 were not pruned automatically"
+  grep -qE '^pnpm store prune version=12\.1\.0 store=.*/stores/v11 base=.*/stores pwd=.*/code/repo-shared-v11 net=0$' \
+    "$cleanup_log" \
+    || fail "shared v11 store must prune through the deterministic highest compatible pin"
+  mv "$cleanup_code/repo-shared-v11" "$cleanup_fixture/repo-shared-v11.hidden"
+
+  # One canonical store selected by pnpm majors with incompatible store ABIs
+  # (v10 vs v11) is review-only. The unrelated trusted v10 store remains
+  # eligible.
   mkdir -p "$cleanup_code/repo-conflict"
   git -C "$cleanup_code/repo-conflict" init -q
   printf '{"packageManager":"pnpm@10.1.0"}\n' >"$cleanup_code/repo-conflict/package.json"
   env "${cleanup_env[@]}" "$cleanup_command" >"$cleanup_fixture/conflicting-majors"
-  grep -qF 'conflicting pnpm majors (10,11)' "$cleanup_fixture/conflicting-majors" \
-    || fail "same-store conflicting pnpm majors were not refused"
+  grep -qF 'conflicting pnpm store versions (v10,v11) from majors (10,11)' "$cleanup_fixture/conflicting-majors" \
+    || fail "same-store conflicting pnpm store versions were not refused"
   grep -qF 'Automatic candidates: 1' "$cleanup_fixture/conflicting-majors" \
     || fail "a conflicting store suppressed an unrelated trusted candidate"
   : >"$cleanup_log"
   env "${cleanup_env[@]}" "$cleanup_command" --yes --force >/dev/null
   [[ "$(grep -c '^pnpm store prune' "$cleanup_log")" -eq 1 ]] \
-    || fail "a conflicting pnpm-major store was pruned automatically"
+    || fail "a conflicting pnpm-store-version store was pruned automatically"
   grep -qF "store=$cleanup_fixture/stores/v10" "$cleanup_log"
   mv "$cleanup_code/repo-conflict" "$cleanup_fixture/repo-conflict.hidden"
 
