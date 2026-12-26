@@ -160,7 +160,12 @@ wider.
   rather than kept as incomplete candidates, because it cannot prove the
   absence of a conflicting selector.
   Exact stable `packageManager` pins are resolved with Corepack networking
-  disabled. Integrity suffixes are accepted, but prerelease pins are
+  disabled. When Corepack's offline cache lacks the pinned version or the
+  primary version probe fails, discovery may fall back offline to an installed
+  `mise` or Homebrew `pnpm` binary whose store ABI matches both the pinned
+  version and the resolved store generation (for example `pnpm` 11 and 12
+  sharing `v11`), failing closed if no compatible binary is installed.
+  Integrity suffixes are accepted, but prerelease pins are
   review-only for unattended maintenance. Ambient HOME selection is
   report-only, never an automatic fallback.
 - **Exact-pin observations persist across runs, never from an incomplete

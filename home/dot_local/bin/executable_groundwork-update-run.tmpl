@@ -14,7 +14,7 @@ set -euo pipefail
 # before this prepend, so the summary still sees a copy that was ahead of
 # Homebrew and does not treat /usr/local/bin as ahead of a mise shim.
 if [[ -z "${GROUNDWORK_PATH_SHADOW_PATH+x}" ]]; then
-  GROUNDWORK_PATH_SHADOW_PATH="$PATH"
+  export GROUNDWORK_PATH_SHADOW_PATH="$PATH"
 fi
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
