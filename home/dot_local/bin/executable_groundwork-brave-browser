@@ -138,11 +138,11 @@ load_profile() {
       data_ok=1
     fi
   fi
-  # A direct run with no profile must not invent a weaker one. Missing data
+  # A direct run with no setup data must not invent a weaker one. Missing data
   # is a failure. A present object still must not turn an absent password
   # manager into "none" or an absent headless flag into false.
   if [[ "$data_ok" -ne 1 ]]; then
-    die "Groundwork profile data is missing, so Brave was not changed."
+    die "Groundwork setup data is missing, so Brave was not changed."
   fi
   if [[ -z "$password_manager" ]]; then
     password_manager="$(printf '%s' "$data" | jq -r '.password_manager // empty')"
@@ -151,7 +151,7 @@ load_profile() {
     headless="$(printf '%s' "$data" | jq -r 'if .headless == true then "true" elif .headless == false then "false" else empty end')"
   fi
   if [[ -z "$password_manager" || -z "$headless" ]]; then
-    die "Groundwork profile data is incomplete, so Brave was not changed."
+    die "Groundwork setup data is incomplete, so Brave was not changed."
   fi
 }
 
@@ -794,7 +794,7 @@ cmd_doctor() {
     exit 0
   fi
   if [[ "$headless" == "true" ]]; then
-    printf '  ok    %s\n' "headless profile selects no GUI browser"
+    printf '  ok    %s\n' "headless setup selects no GUI browser"
     exit 0
   fi
   if ! command_available "$brew_bin"; then

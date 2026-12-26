@@ -1,18 +1,16 @@
 # shellcheck shell=bash
 # Read-only always-on-app process facts. Homebrew quits these GUI apps while
 # replacing their casks and does not relaunch them, so the keyboard driver,
-# launcher, display manager, and menu-bar library are otherwise easy to lose
-# without noticing. Callers decide whether to report or launch; this library
-# only observes.
+# launcher, and display manager are otherwise easy to lose without noticing.
+# Callers decide whether to report or launch; this library only observes.
 
-GW_ALWAYS_ON_APPS='Karabiner-Elements Raycast BetterDisplay Anybox'
+GW_ALWAYS_ON_APPS='Karabiner-Elements Raycast BetterDisplay'
 
 gw_always_on_app_reason() {
   case "$1" in
     Karabiner-Elements) printf 'keyboard rules and permission prompts are visible' ;;
     Raycast) printf 'the launcher hotkey keeps answering' ;;
     BetterDisplay) printf 'display presets and brightness controls stay available' ;;
-    Anybox) printf 'the bookmark library and its shortcuts stay in the menu bar' ;;
     *) printf 'its background service stays available' ;;
   esac
 }

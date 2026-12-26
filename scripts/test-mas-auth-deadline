@@ -83,6 +83,10 @@ if [[ "$ready" -eq 0 ]]; then
   printf '%s\n' "$base"
   exit 0
 fi
+if [[ "${MAS_AUTH_SUDO_MODE:-}" == hang && ! -s "${MAS_AUTH_OWNED:-}" ]]; then
+  printf '%s\n' "$base"
+  exit 0
+fi
 case "$mode" in
   boundary) printf '%s\n' "$((base + 1))" ;;
   expired) printf '%s\n' "$((base + 10))" ;;
@@ -101,8 +105,8 @@ esac
 if [[ "$mode" == hang ]]; then
   sleep 30 &
   printf '%s\n' "$!" >"$owned"
-  wait || true
-  exit 0
+  wait
+  exit 1
 fi
 sleep 0.4
 exit 0

@@ -14,7 +14,7 @@ set -euo pipefail
 # before this prepend, so the summary still sees a copy that was ahead of
 # Homebrew and does not treat /usr/local/bin as ahead of a mise shim.
 if [[ -z "${GROUNDWORK_PATH_SHADOW_PATH+x}" ]]; then
-  GROUNDWORK_PATH_SHADOW_PATH="$PATH"
+  export GROUNDWORK_PATH_SHADOW_PATH="$PATH"
 fi
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
@@ -555,6 +555,8 @@ brew_inventory_current_count=0
 brew_attempted_count=0
 brew_verified_updated_count=0
 homebrew_mutation_failed=0
+homebrew_upgrade_log_written=0
+upgrade_log_recorded="not-created"
 homebrew_status=0
 if command -v brew >/dev/null 2>&1; then
   brew_output_lib="$HOME/.local/share/groundwork/lib/brew-output.sh"
@@ -654,11 +656,23 @@ if command -v brew >/dev/null 2>&1; then
   auto_check_file="$runner_receipt_dir/homebrew-cask-auto-check"
   latest_check_file="$runner_receipt_dir/homebrew-cask-latest-check"
   consent_cask_file="$runner_receipt_dir/homebrew-cask-consent"
+  consent_auto_candidates_file="$runner_receipt_dir/homebrew-cask-auto-priv-in"
+  consent_auto_rows_file="$runner_receipt_dir/homebrew-cask-auto-priv-rows"
+  consent_auto_outdated_file="$runner_receipt_dir/homebrew-cask-auto-priv-out"
+  auto_all_candidates_file="$runner_receipt_dir/homebrew-cask-auto-all-in"
+  auto_all_outdated_file="$runner_receipt_dir/homebrew-cask-auto-all-out"
+  auto_casks="$runner_receipt_dir/homebrew-cask-auto-outdated"
   cask_apps_file="$runner_receipt_dir/homebrew-cask-apps.tsv"
   : >"$ordinary_cask_file"
   : >"$auto_check_file"
   : >"$latest_check_file"
   : >"$consent_cask_file"
+  : >"$consent_auto_candidates_file"
+  : >"$consent_auto_rows_file"
+  : >"$consent_auto_outdated_file"
+  : >"$auto_all_candidates_file"
+  : >"$auto_all_outdated_file"
+  : >"$auto_casks"
   : >"$cask_apps_file"
 
   # Unasked and declined are different reasons for the same outcome, and the
@@ -721,7 +735,7 @@ if command -v brew >/dev/null 2>&1; then
       [[ -n "$token" ]] || continue
       case "$reason" in
         self-updating+privileged-replacement)
-          printf '%s\n' "$token" >>"$auto_check_file"
+          printf '%s\n' "$token" >>"$auto_casks"
           ;;
         privileged-replacement)
           printf '%s\n' "$token" >>"$ordinary_cask_file"
@@ -735,120 +749,13 @@ if command -v brew >/dev/null 2>&1; then
       esac
       brew_consent_count=$((brew_consent_count + 1))
     done <"$consent_cask_file"
+    if [[ -s "$auto_casks" ]]; then
+      LC_ALL=C sort -u "$auto_casks" >"${auto_casks}.sorted"
+      mv -f -- "${auto_casks}.sorted" "$auto_casks"
+    fi
     printf 'Groundwork: you authorized %s privileged cask upgrade(s) for this run.\n' \
       "$brew_consent_count"
   }
-  if [[ "$homebrew_status" -eq 0 && -s "$cask_inventory" ]]; then
-    vendor_updater_policy="$HOME/.local/share/groundwork/vendor-updater-casks.txt"
-    cask_metadata="$(mktemp "$runner_receipt_dir/homebrew-cask-metadata.XXXXXX")"
-    cask_classification="$(mktemp "$runner_receipt_dir/homebrew-cask-classification.XXXXXX")"
-    chmod 600 "$cask_metadata" "$cask_classification"
-    runner_temp="$cask_metadata"
-    installed_casks=()
-    while IFS= read -r cask_token; do installed_casks+=("$cask_token"); done <"$cask_inventory"
-    if ! brew info --json=v2 --cask "${installed_casks[@]}" >"$cask_metadata"; then
-      : >"$cask_classification"
-      echo "Groundwork: Homebrew cask metadata could not be read; no cask upgrade was attempted." >&2
-      homebrew_status=1
-    elif ! gw_brew_classify_cask_metadata \
-      "$cask_metadata" "$cask_inventory" "$vendor_updater_policy" \
-      "$cask_classification"; then
-      : >"$cask_classification"
-      homebrew_status=1
-    fi
-    if [[ "$homebrew_status" -eq 0 ]] \
-      && ! awk -F '\t' 'NF != 6 { exit 1 } { print $1 "\t" $6 }' \
-        "$cask_classification" >"$cask_apps_file"; then
-      echo "Groundwork: Homebrew cask app ownership metadata was malformed; no cask upgrade was attempted." >&2
-      : >"$cask_apps_file"
-      homebrew_status=1
-    fi
-    while [[ "$homebrew_status" -eq 0 ]] \
-      && IFS=$'\t' read -r cask_token cask_disposition cask_reason \
-      cask_installed cask_available cask_apps cask_extra; do
-      if [[ -n "$cask_extra" \
-        || ! "$cask_token" =~ ^[A-Za-z0-9@+._-]+(/[A-Za-z0-9@+._-]+){0,2}$ \
-        || "$cask_apps" == *$'\t'* || "$cask_apps" == *$'\n'* ]]; then
-        echo "Groundwork: the classified Homebrew cask receipt is malformed; no cask upgrade was attempted." >&2
-        homebrew_status=1
-        break
-      fi
-      case "$cask_disposition" in
-        eligible)
-          printf '%s\n' "$cask_token" >>"$ordinary_cask_file"
-          ;;
-        auto-check)
-          printf '%s\n' "$cask_token" >>"$auto_check_file"
-          ;;
-        latest-check)
-          printf '%s\n' "$cask_token" >>"$latest_check_file"
-          ;;
-        consent)
-          printf '%s\t%s\t%s\t%s\n' \
-            "$cask_token" "$cask_reason" "$cask_installed" "$cask_available" \
-            >>"$consent_cask_file"
-          ;;
-        current)
-          brew_inventory_current_count=$((brew_inventory_current_count + 1))
-          ;;
-        vendor-covered)
-          brew_vendor_covered_count=$((brew_vendor_covered_count + 1))
-          printf 'Groundwork vendor-covered: %s remains with its declared self-updater (%s installed; %s available in Homebrew).\n' \
-            "$cask_token" "$cask_installed" "$cask_available"
-          ;;
-        deprecated)
-          brew_deprecated_count=$((brew_deprecated_count + 1))
-          if [[ "$cask_token" == "codex-app" ]]; then
-            cat <<EOF
-Groundwork owner action: deprecated cask codex-app remains installed and was not changed.
-  Inspect exact ownership before optional removal: groundwork-app-remove codex-app
-  Groundwork never blindly uninstalls, zaps, deletes, replaces, or conflates it with ChatGPT.
-EOF
-          else
-            printf 'Groundwork owner action: deprecated cask %s remains installed; review its replacement before removal.\n' \
-              "$cask_token"
-          fi
-          ;;
-        disabled)
-          brew_disabled_count=$((brew_disabled_count + 1))
-          printf 'Groundwork owner action: disabled cask %s %s -> %s remains installed and unchanged.\n' \
-            "$cask_token" "$cask_installed" "$cask_available"
-          printf '  Review its supported replacement or run: brew uninstall --cask %s\n' \
-            "$cask_token"
-          ;;
-        review)
-          printf 'Groundwork review: %s %s -> %s was not upgraded automatically (%s).\n' \
-            "$cask_token" "$cask_installed" "$cask_available" "$cask_reason"
-          case "$cask_reason" in
-            pinned)
-              brew_cask_review_count=$((brew_cask_review_count + 1))
-              brew_cask_pinned_count=$((brew_cask_pinned_count + 1))
-              printf '  Optional owner action: brew unpin --cask %s\n' "$cask_token"
-              ;;
-            no-checksum-unresolved | latest-no-checksum | unverified-vendor-updater)
-              brew_cask_review_count=$((brew_cask_review_count + 1))
-              homebrew_unverified_count=$((homebrew_unverified_count + 1))
-              printf '  No automatic mutation is safe until checksum or updater ownership is verified.\n'
-              ;;
-            *)
-              brew_cask_review_count=$((brew_cask_review_count + 1))
-              printf '  Quit it if running, then run: brew upgrade --cask --require-sha %s\n' "$cask_token"
-              ;;
-          esac
-          ;;
-        *)
-          echo "Groundwork: the classified Homebrew cask disposition is unknown; no cask upgrade was attempted." >&2
-          homebrew_status=1
-          break
-          ;;
-      esac
-    done <"$cask_classification"
-    rm -f -- "$cask_metadata" "$cask_classification"
-    runner_temp=""
-    if [[ "$homebrew_status" -eq 0 && -s "$consent_cask_file" ]]; then
-      offer_privileged_cask_consent
-    fi
-  fi
 
   select_brew_outdated() {
     local label="$1" candidates_file="$2" selected_file="$3"
@@ -906,6 +813,181 @@ EOF
     rm -f -- "$observed_file"
   }
 
+  if [[ "$homebrew_status" -eq 0 && -s "$cask_inventory" ]]; then
+    vendor_updater_policy="$HOME/.local/share/groundwork/vendor-updater-casks.txt"
+    cask_metadata="$(mktemp "$runner_receipt_dir/homebrew-cask-metadata.XXXXXX")"
+    cask_classification="$(mktemp "$runner_receipt_dir/homebrew-cask-classification.XXXXXX")"
+    chmod 600 "$cask_metadata" "$cask_classification"
+    runner_temp="$cask_metadata"
+    installed_casks=()
+    while IFS= read -r cask_token; do installed_casks+=("$cask_token"); done <"$cask_inventory"
+    if ! brew info --json=v2 --cask "${installed_casks[@]}" >"$cask_metadata"; then
+      : >"$cask_classification"
+      echo "Groundwork: Homebrew cask metadata could not be read; no cask upgrade was attempted." >&2
+      homebrew_status=1
+    elif ! gw_brew_classify_cask_metadata \
+      "$cask_metadata" "$cask_inventory" "$vendor_updater_policy" \
+      "$cask_classification" "$applications_dir"; then
+      : >"$cask_classification"
+      homebrew_status=1
+    fi
+    if [[ "$homebrew_status" -eq 0 ]] \
+      && ! awk -F '\t' 'NF != 6 { exit 1 } { print $1 "\t" $6 }' \
+        "$cask_classification" >"$cask_apps_file"; then
+      echo "Groundwork: Homebrew cask app ownership metadata was malformed; no cask upgrade was attempted." >&2
+      : >"$cask_apps_file"
+      homebrew_status=1
+    fi
+    while [[ "$homebrew_status" -eq 0 ]] \
+      && IFS=$'\t' read -r cask_token cask_disposition cask_reason \
+      cask_installed cask_available cask_apps cask_extra; do
+      if [[ -n "$cask_extra" \
+        || ! "$cask_token" =~ ^[A-Za-z0-9@+._-]+(/[A-Za-z0-9@+._-]+){0,2}$ \
+        || "$cask_apps" == *$'\t'* || "$cask_apps" == *$'\n'* ]]; then
+        echo "Groundwork: the classified Homebrew cask receipt is malformed; no cask upgrade was attempted." >&2
+        homebrew_status=1
+        break
+      fi
+      case "$cask_disposition" in
+        eligible)
+          printf '%s\n' "$cask_token" >>"$ordinary_cask_file"
+          ;;
+        auto-check)
+          printf '%s\n' "$cask_token" >>"$auto_check_file"
+          ;;
+        latest-check)
+          printf '%s\n' "$cask_token" >>"$latest_check_file"
+          ;;
+        consent)
+          if [[ "$cask_reason" == "self-updating+privileged-replacement" ]]; then
+            printf '%s\n' "$cask_token" >>"$consent_auto_candidates_file"
+            printf '%s\t%s\t%s\t%s\n' \
+              "$cask_token" "$cask_reason" "$cask_installed" "$cask_available" \
+              >>"$consent_auto_rows_file"
+          else
+            printf '%s\t%s\t%s\t%s\n' \
+              "$cask_token" "$cask_reason" "$cask_installed" "$cask_available" \
+              >>"$consent_cask_file"
+          fi
+          ;;
+        current)
+          brew_inventory_current_count=$((brew_inventory_current_count + 1))
+          ;;
+        vendor-covered)
+          brew_vendor_covered_count=$((brew_vendor_covered_count + 1))
+          printf 'Groundwork vendor-covered: %s remains with its declared self-updater (%s installed; %s available in Homebrew).\n' \
+            "$cask_token" "$cask_installed" "$cask_available"
+          ;;
+        deprecated)
+          brew_deprecated_count=$((brew_deprecated_count + 1))
+          if [[ "$cask_token" == "codex-app" ]]; then
+            cat <<EOF
+Groundwork owner action: deprecated cask codex-app remains installed and was not changed.
+  Inspect exact ownership before optional removal: groundwork-app-remove codex-app
+  Groundwork never blindly uninstalls, zaps, deletes, replaces, or conflates it with ChatGPT.
+EOF
+          else
+            printf 'Groundwork owner action: deprecated cask %s remains installed; review its replacement before removal.\n' \
+              "$cask_token"
+          fi
+          ;;
+        disabled)
+          brew_disabled_count=$((brew_disabled_count + 1))
+          printf 'Groundwork owner action: disabled cask %s %s -> %s remains installed and unchanged.\n' \
+            "$cask_token" "$cask_installed" "$cask_available"
+          printf '  Review its supported replacement or run: brew uninstall --cask %s\n' \
+            "$cask_token"
+          ;;
+        review)
+          case "$cask_reason" in
+            broken-caskroom)
+              brew_cask_review_count=$((brew_cask_review_count + 1))
+              if [[ "$cask_installed" == "null" ]]; then
+                printf 'Groundwork review: %s has a broken Caskroom entry (installed is null; %s available in Homebrew) and was skipped.\n' \
+                  "$cask_token" "$cask_available"
+              else
+                printf 'Groundwork review: %s has a broken Caskroom entry (declared app bundle missing; %s installed, %s available in Homebrew) and was skipped.\n' \
+                  "$cask_token" "$cask_installed" "$cask_available"
+              fi
+              printf '  Repair it with: brew reinstall --cask %s\n' "$cask_token"
+              printf '  Or remove the broken entry with: brew uninstall --cask --force %s\n' "$cask_token"
+              ;;
+            pinned)
+              printf 'Groundwork review: %s %s -> %s was not upgraded automatically (%s).\n' \
+                "$cask_token" "$cask_installed" "$cask_available" "$cask_reason"
+              brew_cask_review_count=$((brew_cask_review_count + 1))
+              brew_cask_pinned_count=$((brew_cask_pinned_count + 1))
+              printf '  Optional owner action: brew unpin --cask %s\n' "$cask_token"
+              ;;
+            no-checksum-unresolved | latest-no-checksum | unverified-vendor-updater)
+              printf 'Groundwork review: %s %s -> %s was not upgraded automatically (%s).\n' \
+                "$cask_token" "$cask_installed" "$cask_available" "$cask_reason"
+              brew_cask_review_count=$((brew_cask_review_count + 1))
+              homebrew_unverified_count=$((homebrew_unverified_count + 1))
+              printf '  No automatic mutation is safe until checksum or updater ownership is verified.\n'
+              ;;
+            *)
+              printf 'Groundwork review: %s %s -> %s was not upgraded automatically (%s).\n' \
+                "$cask_token" "$cask_installed" "$cask_available" "$cask_reason"
+              brew_cask_review_count=$((brew_cask_review_count + 1))
+              printf '  Quit it if running, then run: brew upgrade --cask --require-sha %s\n' "$cask_token"
+              ;;
+          esac
+          ;;
+        *)
+          echo "Groundwork: the classified Homebrew cask disposition is unknown; no cask upgrade was attempted." >&2
+          homebrew_status=1
+          break
+          ;;
+      esac
+    done <"$cask_classification"
+    rm -f -- "$cask_metadata" "$cask_classification"
+    runner_temp=""
+    if [[ "$homebrew_status" -eq 0 ]] \
+      && [[ -s "$auto_check_file" || -s "$consent_auto_candidates_file" ]]; then
+      cat "$auto_check_file" "$consent_auto_candidates_file" >"$auto_all_candidates_file"
+      if select_brew_outdated "self-updating Homebrew casks" \
+        "$auto_all_candidates_file" "$auto_all_outdated_file" \
+        --cask --greedy-auto-updates; then
+        if [[ -s "$auto_check_file" && -s "$auto_all_outdated_file" ]]; then
+          LC_ALL=C sort -u "$auto_check_file" >"${auto_check_file}.sorted"
+          LC_ALL=C comm -12 "$auto_all_outdated_file" "${auto_check_file}.sorted" >"$auto_casks"
+          rm -f -- "${auto_check_file}.sorted"
+        fi
+        if [[ -s "$consent_auto_candidates_file" && -s "$auto_all_outdated_file" ]]; then
+          LC_ALL=C sort -u "$consent_auto_candidates_file" >"${consent_auto_candidates_file}.sorted"
+          LC_ALL=C comm -12 "$auto_all_outdated_file" "${consent_auto_candidates_file}.sorted" \
+            >"$consent_auto_outdated_file"
+          rm -f -- "${consent_auto_candidates_file}.sorted"
+        fi
+        if [[ -s "$consent_auto_outdated_file" ]]; then
+          while IFS=$'\t' read -r consent_token consent_reason consent_installed consent_available; do
+            [[ -n "$consent_token" ]] || continue
+            if grep -qxF -- "$consent_token" "$consent_auto_outdated_file"; then
+              printf '%s\t%s\t%s\t%s\n' \
+                "$consent_token" "$consent_reason" "$consent_installed" "$consent_available" \
+                >>"$consent_cask_file"
+            fi
+          done <"$consent_auto_rows_file"
+        fi
+      else
+        homebrew_status=$?
+      fi
+    fi
+    if [[ "$homebrew_status" -eq 0 ]]; then
+      auto_candidate_count="$(wc -l <"$auto_check_file" | tr -d ' ')"
+      auto_outdated_count="$(wc -l <"$auto_casks" | tr -d ' ')"
+      consent_auto_candidate_count="$(wc -l <"$consent_auto_candidates_file" | tr -d ' ')"
+      consent_auto_outdated_count="$(wc -l <"$consent_auto_outdated_file" | tr -d ' ')"
+      brew_inventory_current_count=$((brew_inventory_current_count \
+        + auto_candidate_count - auto_outdated_count \
+        + consent_auto_candidate_count - consent_auto_outdated_count))
+    fi
+    if [[ "$homebrew_status" -eq 0 && -s "$consent_cask_file" ]]; then
+      offer_privileged_cask_consent
+    fi
+  fi
+
   # Homebrew may quit an application while replacing its cask, matching
   # brew upgrade's own default. --no-app-quit reverses that for this
   # invocation only: the transaction observes the exact executable paths
@@ -919,7 +1001,7 @@ EOF
     ps -axo command= >"$cask_process_snapshot" || cask_process_snapshot_status=$?
   fi
   defer_running_casks() {
-    local selected_file="$1" ready_file="$2" token app_name app_prefix
+    local selected_file="$1" ready_file="$2" token app_name resolved_app_path app_prefix
     local matching_rows cask_is_running
     local cask_app_names=()
     : >"$ready_file"
@@ -946,11 +1028,23 @@ EOF
       cask_is_running=0
       IFS='|' read -r -a cask_app_names <<<"$matching_rows"
       for app_name in "${cask_app_names[@]}"; do
-        if [[ ! "$app_name" =~ ^[^/|[:cntrl:]]+[.]app$ ]]; then
+        if [[ "$app_name" == *'|'* || "$app_name" == *[[:cntrl:]]* \
+          || "$app_name" == *//* || "$app_name" == */../* \
+          || "$app_name" == ../* || "$app_name" == */.. || "$app_name" == ".." \
+          || ! "$app_name" =~ ^/?[^/]+(/[^/]+)*[.]app$ ]]; then
           echo "Groundwork: Homebrew returned an unsafe app bundle name for $token; it was not upgraded." >&2
           return 1
         fi
-        app_prefix="$applications_dir/$app_name/Contents/MacOS/"
+        if [[ "$app_name" == /* ]]; then
+          if [[ "$applications_dir" != "/Applications" && "$app_name" == /Applications/* ]]; then
+            resolved_app_path="$applications_dir/${app_name#/Applications/}"
+          else
+            resolved_app_path="$app_name"
+          fi
+        else
+          resolved_app_path="$applications_dir/$app_name"
+        fi
+        app_prefix="$resolved_app_path/Contents/MacOS/"
         if awk -v prefix="$app_prefix" '
             { command=$0; sub(/^[[:space:]]+/, "", command) }
             index(command, prefix) == 1 { found=1 }
@@ -973,11 +1067,9 @@ EOF
 
   formula_outdated="$runner_receipt_dir/homebrew-formula-outdated"
   ordinary_casks="$runner_receipt_dir/homebrew-cask-ordinary-outdated"
-  auto_casks="$runner_receipt_dir/homebrew-cask-auto-outdated"
   latest_casks="$runner_receipt_dir/homebrew-cask-latest-outdated"
   : >"$formula_outdated"
   : >"$ordinary_casks"
-  : >"$auto_casks"
   : >"$latest_casks"
   if [[ "$homebrew_status" -eq 0 ]]; then
     select_brew_outdated "installed Homebrew formulae" \
@@ -988,23 +1080,16 @@ EOF
   # Ordinary cask metadata already carries Homebrew's normal outdated decision.
   cp "$ordinary_cask_file" "$ordinary_casks"
   if [[ "$homebrew_status" -eq 0 ]]; then
-    select_brew_outdated "self-updating Homebrew casks" \
-      "$auto_check_file" "$auto_casks" --cask --greedy-auto-updates || homebrew_status=$?
-  fi
-  if [[ "$homebrew_status" -eq 0 ]]; then
     select_brew_outdated "Homebrew casks with version latest" \
       "$latest_check_file" "$latest_casks" --cask --greedy-latest || homebrew_status=$?
   fi
   if [[ "$homebrew_status" -eq 0 ]]; then
     formula_candidate_count="$(wc -l <"$formula_candidates" | tr -d ' ')"
     formula_outdated_count="$(wc -l <"$formula_outdated" | tr -d ' ')"
-    auto_candidate_count="$(wc -l <"$auto_check_file" | tr -d ' ')"
-    auto_outdated_count="$(wc -l <"$auto_casks" | tr -d ' ')"
     latest_candidate_count="$(wc -l <"$latest_check_file" | tr -d ' ')"
     latest_outdated_count="$(wc -l <"$latest_casks" | tr -d ' ')"
     brew_inventory_current_count=$((brew_inventory_current_count \
       + formula_candidate_count - formula_outdated_count \
-      + auto_candidate_count - auto_outdated_count \
       + latest_candidate_count - latest_outdated_count))
   fi
 
@@ -1040,7 +1125,7 @@ EOF
   upgrade_log="$(mktemp "$brew_log_dir/homebrew-upgrade.XXXXXX")"
   chmod 600 "$upgrade_log"
   runner_temp="$upgrade_log"
-  runner_temp_final="$upgrade_log_final"
+  runner_temp_final=""
   upgrade_receipt="$runner_receipt_dir/homebrew-upgrade.tsv"
   : >"$upgrade_log"
   : >"$upgrade_receipt"
@@ -1200,11 +1285,27 @@ EOF
       upgrade_status=$?
     fi
   fi
-  mv -f -- "$upgrade_log" "$upgrade_log_final"
-  runner_temp=""
-  runner_temp_final=""
-  gw_brew_report_classification \
-    "Homebrew upgrade" "$upgrade_receipt" "$upgrade_log_final" "$upgrade_status"
+  if [[ "$homebrew_upgrade_started" -eq 1 ]]; then
+    mv -f -- "$upgrade_log" "$upgrade_log_final"
+    homebrew_upgrade_log_written=1
+    upgrade_log_recorded="$upgrade_log_final"
+    runner_temp=""
+    runner_temp_final=""
+    gw_brew_report_classification \
+      "Homebrew upgrade" "$upgrade_receipt" "$upgrade_log_final" "$upgrade_status"
+  else
+    rm -f -- "$upgrade_log"
+    runner_temp=""
+    runner_temp_final=""
+    printf '\nHomebrew upgrade\n'
+    if [[ "$upgrade_status" -ne 0 ]]; then
+      printf '  Result: not run (failed before upgrade; exit %s)\n' "$upgrade_status"
+      echo '  Details: brew upgrade did not run because Homebrew inventory or classification failed above; no upgrade log was written.'
+    else
+      echo '  Result: not run (no eligible outdated packages)'
+      echo '  Details: no brew upgrade command ran; no upgrade log was written.'
+    fi
+  fi
   if [[ "$upgrade_status" -ne 0 && "$homebrew_upgrade_started" -eq 1 ]]; then
     homebrew_mutation_failed=1
     failed_cask="$(awk -F '\t' '$1 == "failed-cask" { print $2; exit }' "$upgrade_receipt")"
@@ -1496,11 +1597,11 @@ if command -v mas >/dev/null 2>&1; then
           if [[ -e "$done_file" ]] || ! kill -0 "$auth_pid" 2>/dev/null; then
             exit 0
           fi
-          for pid in $descendants; do kill -TERM "$pid" 2>/dev/null || true; done
           kill -TERM "$auth_pid" 2>/dev/null || true
+          for pid in $descendants; do kill -TERM "$pid" 2>/dev/null || true; done
           sleep "$mas_auth_kill_grace"
-          for pid in $descendants; do kill -KILL "$pid" 2>/dev/null || true; done
           kill -KILL "$auth_pid" 2>/dev/null || true
+          for pid in $descendants; do kill -KILL "$pid" 2>/dev/null || true; done
           : >"$deadline_file"
           exit 0
         fi
@@ -2713,7 +2814,7 @@ fi
 # see a nonzero status. Per-stage pending records keep the shell reminder active.
 append_maintenance_receipt homebrew-summary "$homebrew_status" \
   "$brew_attempted_count" "$brew_verified_updated_count" \
-  "${upgrade_log_final:-not-created}" || exit 1
+  "$upgrade_log_recorded" || exit 1
 append_maintenance_receipt mas-summary "$mas_status" "$mas_attempted_count" \
   "$mas_verified_updated_count" "$mas_remaining_count" "$mas_timed_out_count" \
   "$mas_failed_count" "$mas_action_required_count" \
@@ -2961,7 +3062,11 @@ fi
 printf '\nResult\n  SUCCESS%s\n' "$result_suffix"
 echo "  The shell reminder will stay quiet until the next stale window."
 if [[ "$brew_lane_status" != "skipped" ]]; then
-  echo "  Homebrew details: ~/.local/state/groundwork/logs/homebrew-upgrade-latest.log"
+  if [[ "$homebrew_upgrade_log_written" -eq 1 ]]; then
+    echo "  Homebrew details: ~/.local/state/groundwork/logs/homebrew-upgrade-latest.log"
+  else
+    echo "  Homebrew details: brew upgrade did not run (no eligible outdated packages)"
+  fi
 fi
 echo "  Maintenance receipt: ~/.local/state/groundwork/receipts/update-all-maintenance-latest.tsv"
 

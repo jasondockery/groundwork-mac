@@ -14,6 +14,12 @@
 {{- $pwManager := "none" -}}
 {{- if hasKey . "password_manager" }}{{- $pwManager = .password_manager -}}{{- end -}}
 {{- $terminalMultiplexer := includeTemplate "terminal-multiplexer-selection" (dict "root" . "missing" "tmux") | trim -}}
+{{- $wsl := false -}}
+{{- if and (eq .chezmoi.os "linux") (hasKey .chezmoi "kernel") -}}
+{{- if contains "microsoft" (lower (toString (get .chezmoi.kernel "osrelease"))) -}}
+{{- $wsl = true -}}
+{{- end -}}
+{{- end -}}
 # Core
 brew "git"
 brew "gh"
@@ -102,11 +108,16 @@ brew "tailscale"
 {{ if eq .chezmoi.os "linux" -}}
 brew "tailscale"
 {{- end }}
+{{ if not $wsl -}}
+# Syncthing user service over Tailscale (skipped on WSL; Windows host runs Syncthing).
+brew "syncthing"
+{{- end }}
 
 {{ if and (eq .chezmoi.os "darwin") (not $headless) -}}
 # macOS desktop apps, fonts, browsers, launchers, and App Store apps
 cask "gitup-app"            # GitUp: fast native GUI for visualizing git history
 cask "ghostty"
+cask "rex-app"              # Rex persistent terminal multiplexer: installs /Applications/Rex.app, rex CLI, and shell completions
 cask "font-jetbrains-mono-nerd-font"
 {{ if eq $pwManager "1password" -}}
 cask "1password"
@@ -123,7 +134,6 @@ brew "defaultbrowser"
 cask "zoom"
 cask "slack"
 cask "raycast"                # keyboard-first launcher; Quicklinks jump to daily links
-mas "Anybox", id: 1593408455  # native bookmarks: menu-bar mode + Anydock profiles (paid; buy in App Store first)
 {{ if $xcode -}}
 mas "Xcode", id: 497799835    # optional native Apple/iOS development; requires App Store sign-in/ownership
 {{- end }}
@@ -140,8 +150,11 @@ cask "t3-code@nightly"       # selected T3 Code train; provider sign-in remains 
 cask "claude"
 cask "chatgpt"
 cask "visual-studio-code"
-cask "cursor"
+cask "grok-build-app"
 cask "opencode-desktop"
+{{ if get $developer "antigravity" -}}
+cask "antigravity"           # Google Antigravity desktop app for Google AI Ultra
+{{ end -}}
 cask "zed"
 {{ if get $developer "personal_apps" -}}
 cask "obsidian"
@@ -149,7 +162,6 @@ cask "obsidian"
 cask "ollama-app"            # menu-bar app for Smart Connections. Skipped when local_inference installs the formula; both provide ollama.
 {{- end }}
 cask "discord"               # communities / gaming / dev servers
-cask "whatsapp"              # messaging
 cask "iina"                  # modern media player (mpv-backed); plays what QuickTime won't
 cask "appcleaner"            # remove plain dragged-in apps and their related files after checking the vendor/Homebrew path first
 {{- end }}
@@ -167,7 +179,10 @@ cask "claude-code@latest"
 {{ end -}}
 cask "codex"
 cask "grok-build"
+{{ if get $developer "antigravity" -}}
+cask "antigravity-cli"       # checksummed agy for the terminal and T3 Code; Homebrew owns updates
+{{ end -}}
 brew "opencode"
 {{ if and (eq .chezmoi.os "linux") (not $headless) -}}
-cask "cursor"
+cask "grok-build-app"
 {{- end }}

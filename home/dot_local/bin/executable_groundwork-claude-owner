@@ -423,7 +423,7 @@ def auto(owner, home, native, versions, backups):
     except VerificationUndone as error:
         try:
             write_state(failed, attempt)
-        except OSError as state_error:
+        except (OSError, RuntimeError) as state_error:
             print(f"Could not record the failed attempt ({state_error}); the next update-all tries again.")
         print(f"Claude Code warning: the handover was undone: {error}")
         print("Check shell overrides that put another claude first; it retries when either version changes.")

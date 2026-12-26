@@ -328,15 +328,22 @@ gw_brew_report_formula_dependents() {
 #   token  eligible|auto-check|latest-check|consent|current|review|vendor-covered|deprecated|disabled  reason  installed  available  app-bundles
 gw_brew_classify_cask_metadata() {
   local metadata_file="$1" expected_tokens_file="$2" vendor_policy_file="$3"
-  local classification_file="$4"
-  local observed_tokens="${classification_file}.observed.$$"
-  local expected_sorted="${classification_file}.expected.$$"
-  local observed_sorted="${classification_file}.observed-sorted.$$"
+  local classification_file="$4" applications_dir="${5:-}"
+  local validation_errors="" validation_status=0 validation_line=""
 
   if [[ ! -r "$metadata_file" || ! -r "$expected_tokens_file" ||
     ! -r "$vendor_policy_file" ]]; then
     echo "Groundwork: Homebrew cask metadata inputs are missing." >&2
     return 1
+  fi
+  if [[ -n "$applications_dir" ]]; then
+    if [[ ! "$applications_dir" =~ ^/[^[:cntrl:]]+$ ||
+      "$applications_dir" == */../* || "$applications_dir" == */.. ||
+      "$applications_dir" == *//* || -L "$applications_dir" ||
+      ! -d "$applications_dir" ]]; then
+      echo "Groundwork: Homebrew cask applications directory is invalid: $applications_dir" >&2
+      return 1
+    fi
   fi
   if ! command -v jq >/dev/null 2>&1; then
     echo "Groundwork: jq is required to classify Homebrew casks safely." >&2
@@ -354,41 +361,112 @@ gw_brew_classify_cask_metadata() {
     return 1
   fi
 
-  if ! jq -e '
-      (.casks | type) == "array" and
-      all(.casks[];
-        (.token | type) == "string" and
-        (.token | test("^[A-Za-z0-9@+._-]+$")) and
-        (.installed | type) == "string" and
-        (.version | type) == "string" and
-        (.sha256 | type) == "string" and
-        has("auto_updates") and
-        ((.auto_updates | type) == "boolean" or .auto_updates == null) and
-        (.pinned | type) == "boolean" and
-        (.outdated | type) == "boolean" and
-        (.deprecated | type) == "boolean" and
-        (.disabled | type) == "boolean" and
-        (.artifacts | type) == "array" and
-        ([.artifacts[]? | select(has("app")) | .app[]?] |
-          all(.[];
-            (type) == "string" and
-            test("^[^/|\\x00-\\x1F\\x7F]+[.]app$"))))
-    ' "$metadata_file" >/dev/null; then
+  validation_errors="$(jq -rs '
+      def valid_token: (type == "string") and test("\\A[A-Za-z0-9@+._-]+\\z");
+      def safe_app_source:
+        (type == "string") and
+        test("\\A[^/|\\x00-\\x1F\\x7F]+(/[^/|\\x00-\\x1F\\x7F]+)*[.]app\\z") and
+        (test("(^|/)[.][.]($|/)") | not);
+      def safe_app_target_opt:
+        (type == "object") and has("target") and
+        (.target | type) == "string" and
+        (.target | test("\\A/?[^/|\\x00-\\x1F\\x7F]+(/[^/|\\x00-\\x1F\\x7F]+)*[.]app\\z")) and
+        (.target | test("(^|/)[.][.]($|/)") | not);
+      def safe_abs_app_target:
+        (type == "string") and
+        test("\\A(/[^/|\\x00-\\x1F\\x7F]+)+[.]app\\z") and
+        (test("(^|/)[.][.]($|/)") | not);
+      def valid_app_artifact:
+        (.app | type) == "array" and
+        (.app | length >= 1 and length <= 2) and
+        (.app[0] | safe_app_source) and
+        (if (.app | length) == 2 then (.app[1] | safe_app_target_opt) else true end);
+      def field_err($name; $expected):
+        if (has($name) | not) then "\($name) is missing"
+        elif (.[$name] | type) != $expected then "\($name) is \(.[$name] | type)"
+        else empty end;
+      if length != 1 then
+        "metadata: expected single JSON object (got \(length) documents)"
+      else
+        .[0] |
+        if (type != "object") then
+          "metadata: expected object (got \(type))"
+        elif (.casks | type) != "array" then
+          "casks: expected array (got \(.casks | type))"
+        else
+          .casks | to_entries[] |
+          .key as $idx | .value as $c |
+          if ($c | type) != "object" then
+            "casks[\($idx)]: expected object (got \($c | type))"
+          else
+            ($c |
+              (if (.token | valid_token) then .token else "casks[\($idx)]" end) as $label |
+              [
+                (if (has("token") | not) then "token is missing"
+                 elif (.token | type) != "string" then "token is \(.token | type)"
+                 elif (.token | valid_token | not) then "token has invalid format"
+                 else empty end),
+                (if has("old_tokens") and .old_tokens != null then
+                   if (.old_tokens | type) != "array" then "old_tokens is \(.old_tokens | type)"
+                   elif (all(.old_tokens[]; valid_token) | not) then "old_tokens has invalid entry"
+                   else empty end
+                 else empty end),
+                (if (has("installed") | not) then "installed is missing"
+                 elif ((.installed | type) != "string" and .installed != null) then "installed is \(.installed | type)"
+                 else empty end),
+                field_err("version"; "string"),
+                field_err("sha256"; "string"),
+                (if (has("auto_updates") | not) then "auto_updates is missing"
+                 elif ((.auto_updates | type) != "boolean" and .auto_updates != null) then "auto_updates is \(.auto_updates | type)"
+                 else empty end),
+                field_err("pinned"; "boolean"),
+                field_err("outdated"; "boolean"),
+                field_err("deprecated"; "boolean"),
+                field_err("disabled"; "boolean"),
+                (if (has("artifacts") | not) then "artifacts is missing"
+                 elif (.artifacts | type) != "array" then "artifacts is \(.artifacts | type)"
+                 elif (all(.artifacts[]; type == "object") | not) then
+                   "artifacts has non-object entry"
+                 elif ([.artifacts[] | select(has("app"))] |
+                       all(.[]; valid_app_artifact) | not) then
+                   "artifacts.app has invalid bundle name"
+                 elif ([.artifacts[] | select(has("app") and has("target") and .target != null) | .target] |
+                       all(.[]; safe_abs_app_target) | not) then
+                   "artifacts.app has invalid target path"
+                 else empty end)
+              ] |
+              if length > 0 then "\($label): \(join(", "))" else empty end)
+          end
+        end
+      end
+    ' "$metadata_file" 2>/dev/null)" || validation_status=$?
+  if [[ "$validation_status" -ne 0 || -n "$validation_errors" ]]; then
     echo "Groundwork: Homebrew returned incomplete or malformed cask metadata; no cask upgrade was attempted." >&2
+    if [[ -n "$validation_errors" ]]; then
+      while IFS= read -r validation_line; do
+        [[ -n "$validation_line" ]] || continue
+        printf '  %s\n' "$validation_line" >&2
+      done <<<"$validation_errors"
+    else
+      echo "  (Homebrew returned unreadable JSON)" >&2
+    fi
     return 1
   fi
 
-  if ! jq -r '.casks[].token' "$metadata_file" >"$observed_tokens"; then
-    rm -f -- "$observed_tokens" "$expected_sorted" "$observed_sorted"
-    return 1
-  fi
-  LC_ALL=C sort "$expected_tokens_file" >"$expected_sorted"
-  LC_ALL=C sort "$observed_tokens" >"$observed_sorted"
-  if [[ -n "$(uniq -d "$expected_sorted")" ||
-  -n "$(uniq -d "$observed_sorted")" ]] \
-    || ! cmp -s "$expected_sorted" "$observed_sorted"; then
+  if ! jq -e --rawfile expected_raw "$expected_tokens_file" '
+      ($expected_raw | split("\n") | map(select(length > 0))) as $expected |
+      [.casks[].token] as $observed |
+      [.casks[] | (.old_tokens // [])[]] as $all_old |
+      ($observed + $all_old) as $all_known |
+      ($expected | length) == ($expected | unique | length) and
+      ($observed | length) == ($observed | unique | length) and
+      ($all_known | length) == ($all_known | unique | length) and
+      all(.casks[];
+        ([.token] + (.old_tokens // [])) |
+        any(. as $t | ($expected | index($t)) != null)) and
+      all($expected[]; . as $e | ($all_known | index($e)) != null)
+    ' "$metadata_file" >/dev/null; then
     echo "Groundwork: Homebrew cask metadata did not match the exact installed token set; no cask upgrade was attempted." >&2
-    rm -f -- "$observed_tokens" "$expected_sorted" "$observed_sorted"
     return 1
   fi
 
@@ -401,13 +479,17 @@ gw_brew_classify_cask_metadata() {
           .uninstall[]? |
           keys[] ] |
         any(. == "launchctl" or . == "delete")) as $privileged_replacement |
-      ([ $c.artifacts[]? | select(has("app")) | .app[]? ] | unique | join("|")) as $apps |
+      ([ $c.artifacts[]? | select(has("app")) |
+          if (has("target") and .target != null) then .target
+          elif (.app | length) == 2 then .app[1].target
+          else (.app[0] | split("/")[-1]) end ] | unique | join("|")) as $apps |
       (if $c.auto_updates and $privileged_replacement then
          "self-updating+privileged-replacement"
        elif $c.auto_updates then "self-updating"
        elif $privileged_replacement then "privileged-replacement"
        else "ordinary" end) as $ownership |
-      (if $c.pinned then ["review", "pinned"]
+      (if $c.installed == null then ["review", "broken-caskroom"]
+       elif $c.pinned then ["review", "pinned"]
        elif $c.disabled then ["disabled", "disabled"]
        elif $c.deprecated then ["deprecated", "deprecated"]
        elif $c.installed == $c.version and ($c.outdated | not) then ["current", $ownership]
@@ -423,13 +505,57 @@ gw_brew_classify_cask_metadata() {
        elif $c.auto_updates then ["auto-check", "targeted-greedy-auto-updates"]
        elif $c.outdated then ["eligible", "ordinary"]
        else ["current", "ordinary"] end) as $decision |
-      [ $c.token, $decision[0], $decision[1], $c.installed, $c.version, $apps ] | @tsv
+      [ $c.token, $decision[0], $decision[1], ($c.installed // "null"), $c.version, $apps ] | @tsv
     ' "$metadata_file" >"$classification_file"; then
-    rm -f -- "$observed_tokens" "$expected_sorted" "$observed_sorted" "$classification_file"
+    rm -f -- "$classification_file"
     echo "Groundwork: Homebrew cask classification failed; no cask upgrade was attempted." >&2
     return 1
   fi
-  rm -f -- "$observed_tokens" "$expected_sorted" "$observed_sorted"
+
+  if [[ -n "$applications_dir" ]]; then
+    local apps_checked_file="${classification_file}.apps.$$"
+    local cask_token cask_disposition cask_reason cask_installed cask_available cask_apps
+    local app_target check_path app_missing
+    local cask_target_list=()
+    : >"$apps_checked_file"
+    while IFS=$'\t' read -r cask_token cask_disposition cask_reason \
+      cask_installed cask_available cask_apps; do
+      [[ -n "$cask_token" ]] || continue
+      if [[ "$cask_installed" != "null" && "$cask_disposition" != "disabled" &&
+        "$cask_disposition" != "deprecated" && -n "$cask_apps" ]]; then
+        app_missing=0
+        IFS='|' read -r -a cask_target_list <<<"$cask_apps"
+        for app_target in "${cask_target_list[@]}"; do
+          if [[ "$app_target" == /* ]]; then
+            if [[ "$applications_dir" != "/Applications" && "$app_target" == /Applications/* ]]; then
+              check_path="$applications_dir/${app_target#/Applications/}"
+            else
+              check_path="$app_target"
+            fi
+          else
+            check_path="$applications_dir/$app_target"
+          fi
+          if [[ ! -d "$check_path" ]]; then
+            app_missing=1
+            break
+          fi
+        done
+        if [[ "$app_missing" -eq 1 ]]; then
+          cask_disposition="review"
+          cask_reason="broken-caskroom"
+        fi
+      fi
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$cask_token" "$cask_disposition" "$cask_reason" \
+        "$cask_installed" "$cask_available" "$cask_apps" \
+        >>"$apps_checked_file"
+    done <"$classification_file"
+    if ! mv -f -- "$apps_checked_file" "$classification_file"; then
+      rm -f -- "$apps_checked_file" "$classification_file"
+      echo "Groundwork: Homebrew cask classification failed while recording app bundle checks." >&2
+      return 1
+    fi
+  fi
 }
 
 # Validate an updater observation against the exact candidate set and write the
@@ -541,6 +667,15 @@ gw_brew_child_stopped() {
   [[ "$state" == Z* ]]
 }
 
+# Whole-second `date +%s` stamps represent an instant anywhere in [S, S+1), so
+# an N-second bound has provably elapsed only once the clock reads MORE than
+# S + N. Same rule as bounded_seconds_elapsed in maintenance-runner.sh: never
+# compare with -ge / -lt, which can cut a 1-second grace to 0ms on a clock edge.
+gw_brew_seconds_elapsed() {
+  local since="$1" bound="$2" now="$3"
+  [[ "$now" -gt $((since + bound)) ]]
+}
+
 # Stop one direct child with bounded TERM-to-KILL escalation, then reap it.
 gw_brew_stop_child() {
   local pid="$1" parent="$2" grace="$3" poll="$4" stopped_at now
@@ -552,7 +687,7 @@ gw_brew_stop_child() {
   stopped_at="$(date +%s)"
   while ! gw_brew_child_stopped "$pid" "$parent"; do
     now="$(date +%s)"
-    [[ "$now" -lt $((stopped_at + grace)) ]] || break
+    ! gw_brew_seconds_elapsed "$stopped_at" "$grace" "$now" || break
     sleep "$poll"
   done
   if ! gw_brew_child_stopped "$pid" "$parent"; then
@@ -560,7 +695,7 @@ gw_brew_stop_child() {
     stopped_at="$(date +%s)"
     while ! gw_brew_child_stopped "$pid" "$parent"; do
       now="$(date +%s)"
-      [[ "$now" -lt $((stopped_at + grace)) ]] || break
+      ! gw_brew_seconds_elapsed "$stopped_at" "$grace" "$now" || break
       sleep "$poll"
     done
   fi
@@ -588,7 +723,7 @@ gw_brew_pid_stopped() {
     if [[ -n "$state" && "$state" == Z* ]]; then
       return 0
     fi
-    [[ "$(date +%s)" -lt $((stopped_at + grace)) ]] || return 1
+    ! gw_brew_seconds_elapsed "$stopped_at" "$grace" "$(date +%s)" || return 1
     sleep "$poll"
   done
 }
@@ -842,14 +977,14 @@ gw_brew_cancel_group() {
   kill -TERM "-$pgid" 2>/dev/null || true
   stopped_at="$(date +%s)"
   while gw_brew_group_alive "$pgid" \
-    && [[ "$(date +%s)" -lt $((stopped_at + grace)) ]]; do
+    && ! gw_brew_seconds_elapsed "$stopped_at" "$grace" "$(date +%s)"; do
     sleep "$poll"
   done
   gw_brew_group_alive "$pgid" || return 0
   kill -KILL "-$pgid" 2>/dev/null || true
   stopped_at="$(date +%s)"
   while gw_brew_group_alive "$pgid" \
-    && [[ "$(date +%s)" -lt $((stopped_at + grace)) ]]; do
+    && ! gw_brew_seconds_elapsed "$stopped_at" "$grace" "$(date +%s)"; do
     sleep "$poll"
   done
   if gw_brew_group_alive "$pgid"; then
@@ -1038,7 +1173,7 @@ gw_brew_watchdog() {
         >/dev/tty || true
       next_stall=$((now + stall))
     fi
-    if [[ "$now" -ge $((started + deadline)) ]]; then
+    if gw_brew_seconds_elapsed "$started" "$deadline" "$now"; then
       printf '\r\nGroundwork: %s exceeded its %ss hard deadline; cancelling it.\r\n' \
         "$label" "$deadline" >/dev/tty
       printf 'timed-out\n' >"$marker"

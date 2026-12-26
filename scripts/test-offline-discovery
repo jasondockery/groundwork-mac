@@ -1,17 +1,63 @@
 #!/usr/bin/env python3
 """Exercise cleanup's offline selection policy through its real process boundary."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
 FIXTURE_PIN = '40.5.6'
+# Validator-owned direct runner matching install_fixture_policy_runner in
+# scripts/validate-groundwork. Policy-only tests use this to avoid paying real
+# process-group polling overhead; deadline, timing, and parallel-probe runtime
+# tests explicitly install the real maintenance-runner.sh.
+POLICY_RUNNER = """#!/usr/bin/env bash
+
+run_bounded_internal() {
+  local label="$1" seconds="$2" output="$3" status=0
+  shift 3
+  : "$seconds"
+  if [[ -n "$output" ]]; then
+    ("$@" </dev/null >"$output") || status=$?
+  else
+    ("$@" </dev/null) || status=$?
+  fi
+  return "$status"
+}
+
+run_bounded() {
+  local label="$1"
+  shift
+  echo "  Running: $label (fixture policy runner; Ctrl-C cancels)"
+  run_bounded_internal "$label" "${deadline:-1}" "" "$@"
+}
+
+run_bounded_capture() {
+  local label="$1" output="$2"
+  shift 2
+  run_bounded_internal "$label" "${observe_deadline:-1}" "$output" "$@"
+}
+
+exit_if_terminal_status() {
+  case "$1" in
+    125 | 129 | 130 | 143) exit "$1" ;;
+  esac
+}
+"""
+HEAVY_TESTS_FIRST = (
+    'test_large_worktree_inventory_finishes_within_the_deadline_with_bounded_parallel_probes',
+    'test_repeated_incomplete_discovery_resets_invalid_counters',
+    'test_repeated_incomplete_discovery_names_its_limits_and_escalates',
+    'test_each_store_selection_file_invalidates_the_cache',
+    'test_each_store_environment_input_invalidates_the_cache',
+)
 
 
 class OfflineTests(unittest.TestCase):
@@ -29,7 +75,9 @@ class OfflineTests(unittest.TestCase):
         self.stores.mkdir()
         lib = self.home / '.local/share/groundwork/lib'
         lib.mkdir(parents=True)
-        shutil.copy(REPO / 'home/dot_local/share/groundwork/lib/maintenance-runner.sh', lib)
+        self.maintenance_runner = lib / 'maintenance-runner.sh'
+        self.maintenance_runner.write_text(POLICY_RUNNER)
+        self.maintenance_runner.chmod(0o755)
         locklib = self.home / '.local/lib/groundwork'
         locklib.mkdir(parents=True)
         shutil.copy(REPO / 'home/dot_local/lib/groundwork/update-lock.sh', locklib)
@@ -78,8 +126,12 @@ esac''')
                         COREPACK_ENV_FILE='0',
                         GROUNDWORK_MAINTENANCE_POLL_SECONDS='0.05',
                         GROUNDWORK_MAINTENANCE_CANCEL_GRACE_SECONDS='1')
-        for name in ('GROUNDWORK_UPDATE_LOCK_HELD', 'GROUNDWORK_UPDATE_LOCK_TOKEN', 'COREPACK_HOME'):
+        for name in ('GROUNDWORK_UPDATE_LOCK_HELD', 'GROUNDWORK_UPDATE_LOCK_TOKEN',
+                     'GROUNDWORK_PATH_SHADOW_PATH', 'COREPACK_HOME'):
             self.env.pop(name, None)
+
+    def use_real_maintenance_runner(self):
+        shutil.copy(REPO / 'home/dot_local/share/groundwork/lib/maintenance-runner.sh', self.maintenance_runner)
 
     def script(self, path, body):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -448,10 +500,12 @@ if [[ -f "$path/.fixture-device" ]]; then cat "$path/.fixture-device"; exit 0; f
 for real in /usr/bin/stat /bin/stat; do [[ -x "$real" ]] && exec "$real" "$@"; done
 exit 1""")
         repos = self.worktrees(2)
+        (self.root / '.fixture-device').write_text('7\n')
         for repo in repos:
             (repo / '.fixture-device').write_text('7\n')
 
         def move():
+            (self.root / '.fixture-device').write_text('8\n')
             for repo in repos:
                 (repo / '.fixture-device').write_text('8\n')
         self.cache_cycle(move)
@@ -607,7 +661,111 @@ exit 1""")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('2 store probes for 2 pinned records; 0 shared in this run', result.stdout)
 
+    @unittest.skipIf(os.geteuid() == 0, 'root can write a read-only directory')
+    def test_ancestor_writability_on_non_home_volume_splits_subtrees_and_invalidates_cache(self):
+        # Simulate a non-home volume (device 42) whose root is unwritable, with
+        # two writable subtrees under it. pnpm 11/12 falls back to the highest
+        # writable ancestor on the repository's device when it cannot hard-link
+        # into the pnpm home, so each subtree resolves its own .pnpm-store.
+        self.script(self.bin / 'stat', """path="${!#}"
+if [[ -f "$path/.fixture-device" ]]; then cat "$path/.fixture-device"; exit 0; fi
+for real in /usr/bin/stat /bin/stat; do [[ -x "$real" ]] && exec "$real" "$@"; done
+exit 1""")
+        proxy = (self.bin / 'pnpm').resolve()
+        self.script(proxy, """printf 'pnpm %s at %s\\n' "$*" "$PWD" >>"$REVIEW_CALLS"
+if [[ "${1:-}" == --store-dir ]]; then shift 2; fi
+case "$*" in
+'store path')
+  dir="$PWD"
+  repo_dev="$(cat "$dir/.fixture-device")"
+  chosen=""
+  while :; do
+    if [[ -f "$dir/.fixture-device" && "$(cat "$dir/.fixture-device")" == "$repo_dev" && -w "$dir" ]]; then
+      chosen="$dir"
+    fi
+    [[ "$dir" != / ]] || break
+    dir="$(dirname "$dir")"
+  done
+  printf '%s/.pnpm-store/v40\\n' "$chosen"
+  ;;
+--version) jq -r '.packageManager | sub("^pnpm@"; "")' package.json ;;
+'store prune'*) ;;
+*) exit 64 ;;
+esac""")
+        volume = self.root / 'non-home-volume'
+        sub_a = volume / 'subtree-a'
+        sub_b = volume / 'subtree-b'
+        repo_a1 = sub_a / 'wt1'
+        repo_a2 = sub_a / 'wt2'
+        repo_b = sub_b / 'wt1'
+        for directory in (volume, sub_a, sub_b, repo_a1, repo_a2, repo_b):
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / '.fixture-device').write_text('42\n')
+        for store_root in (volume / '.pnpm-store', sub_a / '.pnpm-store', sub_b / '.pnpm-store'):
+            (store_root / 'v40').mkdir(parents=True, exist_ok=True)
+        with (self.home / '.config/groundwork/repos.conf').open('a') as config:
+            config.write(f'trusted_pnpm_store_root = {volume / ".pnpm-store"}\n')
+            config.write(f'trusted_pnpm_store_root = {sub_a / ".pnpm-store"}\n')
+            config.write(f'trusted_pnpm_store_root = {sub_b / ".pnpm-store"}\n')
+        for repo in (repo_a1, repo_a2, repo_b):
+            (repo / 'package.json').write_text(json.dumps({'packageManager': 'pnpm@' + FIXTURE_PIN}))
+            (repo / 'pnpm-lock.yaml').write_text('lockfileVersion: 9\n')
+            with self.records.open('a') as records:
+                records.write(str(repo) + '\tfixture\n')
+        volume.chmod(0o555)
+        self.addCleanup(volume.chmod, 0o755)
+
+        first = self.run_cleanup('--yes')
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        # wt1 and wt2 inside subtree-a share one probe; subtree-b gets its own.
+        self.assertIn('2 store probes for 3 pinned records; 1 shared in this run', first.stdout)
+        self.assertIn(str(sub_a / '.pnpm-store/v40'), first.stdout)
+        self.assertIn(str(sub_b / '.pnpm-store/v40'), first.stdout)
+        self.assertNotIn(str(volume / '.pnpm-store/v40'), first.stdout)
+
+        # Second run hits the cache for both subtrees while volume stays read-only.
+        self.calls.unlink(missing_ok=True)
+        cached = self.run_cleanup('--yes')
+        self.assertEqual(cached.returncode, 0, cached.stdout + cached.stderr)
+        self.assertIn('0 store probes for 3 pinned records; 1 shared in this run, 2 from the result cache',
+                      cached.stdout)
+
+        # Making the volume root writable changes the ancestor fallback for all
+        # three records, invalidating the cache and unifying their store context.
+        volume.chmod(0o755)
+        self.calls.unlink(missing_ok=True)
+        after = self.run_cleanup('--yes')
+        self.assertEqual(after.returncode, 0, after.stdout + after.stderr)
+        self.assertIn('1 store probes for 3 pinned records; 2 shared in this run, 0 from the result cache',
+                      after.stdout)
+        report = self.run_cleanup()
+        self.assertIn(str(volume / '.pnpm-store/v40'), report.stdout)
+        self.assertIn('Selectors: 3', report.stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can write a read-only directory')
+    def test_unwritable_intermediate_ancestor_splits_sibling_subtrees(self):
+        ro_mid = self.root / 'ro-mid'
+        sub_a = ro_mid / 'sub-a'
+        sub_b = ro_mid / 'sub-b'
+        repo_a = sub_a / 'repo'
+        repo_b = sub_b / 'repo'
+        store = self.stores / 'v40'
+        store.mkdir(exist_ok=True)
+        for repo in (repo_a, repo_b):
+            repo.mkdir(parents=True)
+            (repo / 'package.json').write_text(json.dumps({'packageManager': 'pnpm@' + FIXTURE_PIN}))
+            (repo / 'pnpm-lock.yaml').write_text('lockfileVersion: 9\n')
+            (repo / '.npmrc').write_text('fixture-store=' + str(store) + '\n')
+            with self.records.open('a') as records:
+                records.write(str(repo) + '\tfixture\n')
+        ro_mid.chmod(0o555)
+        self.addCleanup(ro_mid.chmod, 0o755)
+        result = self.run_cleanup()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('2 store probes for 2 pinned records; 0 shared in this run', result.stdout)
+
     def test_cadence_is_read_once_so_a_mid_run_day_boundary_cannot_prune_cached_selections(self):
+        self.use_real_maintenance_runner()
         self.worktrees(2)
         result = self.run_cleanup('--yes')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -694,6 +852,7 @@ exec "$@"
         return self.home / '.local/state/groundwork/update-all-pending/pnpm'
 
     def test_discovery_timeout_warns_skips_pnpm_and_records_no_repair(self):
+        self.use_real_maintenance_runner()
         self.repository('first-ready')
         slow = self.repository('second-hangs')
         (slow / '.hang').touch()
@@ -717,6 +876,7 @@ exec "$@"
         self.assertFalse((state / 'pnpm-prune-last-success').exists())
 
     def test_incomplete_discovery_keeps_completed_notes_and_diagnostics(self):
+        self.use_real_maintenance_runner()
         broken = self.root / 'broken-json'
         broken.mkdir()
         (broken / 'package.json').write_text('{not json')
@@ -743,6 +903,7 @@ exec "$@"
         self.assertNotIn(' store prune', self.calls.read_text())
 
     def test_repeated_incomplete_discovery_names_its_limits_and_escalates(self):
+        self.use_real_maintenance_runner()
         slow = self.repository('hangs')
         (slow / '.hang').touch()
         self.env['GROUNDWORK_PNPM_DISCOVERY_DEADLINE_SECONDS'] = '1'
@@ -774,19 +935,29 @@ exec "$@"
         report = self.run_cleanup()
         self.assertNotIn('have not been cleaned', report.stdout, 'report mode must not count itself')
         self.assertEqual(counter.read_text(), '2\n')
-        for invalid in ('garbage\n', '08\n', '09\n', '0012\n', '1234567\n'):
-            with self.subTest(invalid=invalid):
-                counter.write_text(invalid)
-                result = self.run_cleanup('--yes')
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(counter.read_text(), '1\n')
         (slow / '.hang').unlink()
         result = self.run_cleanup('--yes')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('complete.', result.stdout)
         self.assertFalse(counter.exists())
 
+    def test_repeated_incomplete_discovery_resets_invalid_counters(self):
+        self.use_real_maintenance_runner()
+        slow = self.repository('hangs')
+        (slow / '.hang').touch()
+        self.env['GROUNDWORK_PNPM_DISCOVERY_DEADLINE_SECONDS'] = '1'
+        self.env['GROUNDWORK_PNPM_DISCOVERY_JOBS'] = '3'
+        counter = self.home / '.local/state/groundwork/pnpm-discovery-incomplete-runs'
+        counter.parent.mkdir(parents=True, exist_ok=True)
+        for invalid in ('garbage\n', '08\n', '09\n', '0012\n', '1234567\n'):
+            with self.subTest(invalid=invalid):
+                counter.write_text(invalid)
+                result = self.run_cleanup('--yes')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(counter.read_text(), '1\n')
+
     def test_discovery_timeout_reports_its_receipt_status(self):
+        self.use_real_maintenance_runner()
         slow = self.repository('hangs')
         (slow / '.hang').touch()
         self.env['GROUNDWORK_PNPM_DISCOVERY_DEADLINE_SECONDS'] = '1'
@@ -806,6 +977,7 @@ exec "$@"
         self.assertIn('pnpm\tdiscovery-incomplete\n', receipt.read_text())
 
     def test_discovery_timeout_keeps_a_real_pending_repair_failing(self):
+        self.use_real_maintenance_runner()
         self.pending().parent.mkdir(parents=True)
         self.pending().write_text('2026-10-01T00:00:00Z pnpm store maintenance failed (exit 3)\n')
         slow = self.repository('hangs')
@@ -818,6 +990,7 @@ exec "$@"
         self.assertNotIn(' store prune', self.calls.read_text())
 
     def test_discovery_only_reminder_from_earlier_releases_is_retired(self):
+        self.use_real_maintenance_runner()
         self.pending().parent.mkdir(parents=True)
         self.pending().write_text('2026-10-01T00:00:00Z exact repository discovery is unavailable; '
                                   'no pnpm store was touched\n')
@@ -838,6 +1011,7 @@ exec "$@"
         self.assertIn('pnpm store maintenance failed (exit 3)', self.pending().read_text())
 
     def test_large_worktree_inventory_finishes_within_the_deadline_with_bounded_parallel_probes(self):
+        self.use_real_maintenance_runner()
         # 25 repositories x 10 records (a main checkout plus nine linked
         # worktrees sharing its lockfile): exact pins, one uncached pin, npm
         # pins, records without package.json, and mostly no node_modules.
@@ -899,5 +1073,465 @@ exec "$@"
                 self.assertEqual(result.returncode, 64, result.stdout + result.stderr)
                 self.assertFalse(self.calls.exists())
 
+    def test_probe_log_retention_prunes_only_oldest_matching_regular_files(self):
+        self.repository('uncached', offline=True)
+        logs_dir = self.home / '.local/state/groundwork/logs'
+        logs_dir.mkdir(parents=True)
+        base_time = time.time() - 3600
+        seeded = []
+        for index in range(13):
+            log_file = logs_dir / f'pnpm-offline-probes.seed{index:02d}'
+            log_file.write_text(f'seed {index}\n')
+            mtime = base_time + index * 60
+            os.utime(log_file, (mtime, mtime))
+            seeded.append(log_file)
+        unrelated = [
+            logs_dir / 'homebrew-upgrade-latest.log',
+            logs_dir / 'mac-app-store-latest.log',
+            logs_dir / 'pnpm-offline-probes',
+            logs_dir / 'other-pnpm-offline-probes.old',
+        ]
+        for path in unrelated:
+            path.write_text('keep\n')
+            os.utime(path, (base_time - 600, base_time - 600))
+        symlink_target = self.root / 'outside-target.log'
+        symlink_target.write_text('outside\n')
+        os.utime(symlink_target, (base_time - 600, base_time - 600))
+        probe_symlink = logs_dir / 'pnpm-offline-probes.symlink'
+        probe_symlink.symlink_to(symlink_target)
+        subdir = logs_dir / 'pnpm-offline-probes.subdir'
+        subdir.mkdir()
+        nested = subdir / 'pnpm-offline-probes.nested'
+        nested.write_text('nested\n')
+        os.utime(nested, (base_time - 600, base_time - 600))
+
+        report = self.run_cleanup()
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+        for path in seeded + unrelated + [symlink_target, nested]:
+            self.assertTrue(path.exists(), f'report mode removed {path}')
+        self.assertTrue(probe_symlink.is_symlink())
+
+        acted = self.run_cleanup('--yes')
+        self.assertEqual(acted.returncode, 0, acted.stdout + acted.stderr)
+        for old_log in seeded[:4]:
+            self.assertFalse(old_log.exists(), f'expected oldest log removed: {old_log}')
+        for kept_log in seeded[4:]:
+            self.assertTrue(kept_log.exists(), f'expected recent log kept: {kept_log}')
+        regular_logs = [
+            path for path in logs_dir.glob('pnpm-offline-probes.*')
+            if not path.is_symlink() and path.is_file()
+        ]
+        self.assertEqual(len(regular_logs), 10)
+        new_logs = [path for path in regular_logs if path not in seeded]
+        self.assertEqual(len(new_logs), 1)
+        self.assertIn('Network access disabled', new_logs[0].read_text())
+        self.assertEqual(stat.S_IMODE(new_logs[0].stat().st_mode), 0o600)
+        for path in unrelated + [symlink_target, nested]:
+            self.assertTrue(path.exists(), f'acting mode touched unrelated path: {path}')
+        self.assertTrue(probe_symlink.is_symlink())
+        self.assertEqual(symlink_target.read_text(), 'outside\n')
+
+    def test_probe_log_retention_keeps_new_log_and_validates_limit(self):
+        self.repository('uncached', offline=True)
+        logs_dir = self.home / '.local/state/groundwork/logs'
+        logs_dir.mkdir(parents=True)
+        future_time = time.time() + 3600
+        for index in range(3):
+            log_file = logs_dir / f'pnpm-offline-probes.future{index}'
+            log_file.write_text(f'future {index}\n')
+            os.utime(log_file, (future_time + index * 60, future_time + index * 60))
+        self.env['GROUNDWORK_PNPM_PROBE_LOG_RETENTION'] = '1'
+        result = self.run_cleanup('--yes')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        remaining = list(logs_dir.glob('pnpm-offline-probes.*'))
+        self.assertEqual(len(remaining), 1)
+        self.assertIn('Network access disabled', remaining[0].read_text())
+
+        for invalid in ('0', 'many'):
+            with self.subTest(invalid=invalid):
+                self.calls.unlink(missing_ok=True)
+                self.env['GROUNDWORK_PNPM_PROBE_LOG_RETENTION'] = invalid
+                invalid_run = self.run_cleanup()
+                self.assertEqual(invalid_run.returncode, 64, invalid_run.stdout + invalid_run.stderr)
+                self.assertFalse(self.calls.exists())
+
+    def test_probe_log_retention_ignores_symlinked_logs_directory(self):
+        self.repository('cached', pin='39.0.1', generation='v39')
+        real_logs = self.root / 'real-logs'
+        real_logs.mkdir()
+        base_time = time.time() - 3600
+        seeded = []
+        for index in range(12):
+            log_file = real_logs / f'pnpm-offline-probes.ext{index:02d}'
+            log_file.write_text(f'ext {index}\n')
+            os.utime(log_file, (base_time + index * 60, base_time + index * 60))
+            seeded.append(log_file)
+        state_dir = self.home / '.local/state/groundwork'
+        state_dir.mkdir(parents=True)
+        (state_dir / 'logs').symlink_to(real_logs)
+        result = self.run_cleanup('--yes')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for path in seeded:
+            self.assertTrue(path.exists(), f'symlinked logs dir entry removed: {path}')
+
+    def make_direct_pnpm(self, path, version, generation):
+        store = self.stores / generation
+        store.mkdir(exist_ok=True)
+        # Simulate real pnpm's built-in packageManager version switcher: when
+        # package.json pins a different version, refuse unless all six
+        # switcher-disabling env vars are set.
+        self.script(path, f'''printf 'fallback-pnpm({version}) %s at %s network=%s prompt=%s MISE_OFFLINE=%s\\n' \\
+  "$*" "$PWD" "${{COREPACK_ENABLE_NETWORK:-unset}}" "${{COREPACK_ENABLE_DOWNLOAD_PROMPT:-unset}}" \\
+  "${{MISE_OFFLINE-unset}}" >>"$REVIEW_CALLS"
+if [[ -f package.json ]]; then
+  pinned="$(jq -r '.packageManager // empty | sub("^pnpm@"; "") | sub("\\\\+.*$"; "")' package.json)"
+  if [[ -n "$pinned" && "$pinned" != '{version}' ]]; then
+    if [[ "${{pnpm_config_pm_on_fail:-}}" != "ignore" \\
+      || "${{npm_config_pm_on_fail:-}}" != "ignore" \\
+      || "${{pnpm_config_manage_package_manager_versions:-}}" != "false" \\
+      || "${{npm_config_manage_package_manager_versions:-}}" != "false" \\
+      || "${{pnpm_config_package_manager_strict_version:-}}" != "false" \\
+      || "${{npm_config_package_manager_strict_version:-}}" != "false" ]]; then
+      echo "ERR_PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS: attempted to switch to pnpm@$pinned" >&2
+      exit 1
+    fi
+  fi
+fi
+if [[ -f .fallback-fails ]]; then
+  echo 'repo-specific fallback failure' >&2
+  exit 1
+fi
+store_base=""
+if [[ "${{1:-}}" == --store-dir ]]; then
+  store_base="$2"
+  shift 2
+fi
+case "$*" in
+--version) printf '%s\\n' '{version}' ;;
+'store path')
+  if [[ -n "$store_base" ]]; then
+    printf '%s/{generation}\\n' "$store_base"
+  else
+    printf '%s\\n' '{store}'
+  fi
+  ;;
+'store prune'*) ;;
+*) exit 64 ;;
+esac''')
+        return store
+
+    def test_corepack_miss_falls_back_to_compatible_mise_or_homebrew_pnpm(self):
+        # (a1) Corepack offline cache miss for pnpm@12.30.1 falls back to an
+        # installed mise pnpm@11.4.0 sharing the v11 store ABI (different
+        # version than pin, verifying pnpm's built-in switcher is disabled).
+        repo = self.repository('sworps-uncached', offline=True, pin='12.30.1', generation='v11')
+        (repo / 'pnpm-lock.yaml').write_text('lockfileVersion: 9\n')
+        mise_pnpm = self.root / 'mise-installs/pnpm/11.4.0/bin/pnpm'
+        store_v11 = self.make_direct_pnpm(mise_pnpm, '11.4.0', 'v11')
+        self.script(self.bin / 'mise', f'''printf 'mise %s offline=%s auto=%s exec=%s not-found=%s task=%s\\n' \\
+  "$*" "${{MISE_OFFLINE-unset}}" "${{MISE_AUTO_INSTALL-unset}}" "${{MISE_EXEC_AUTO_INSTALL-unset}}" \\
+  "${{MISE_NOT_FOUND_AUTO_INSTALL-unset}}" "${{MISE_TASK_RUN_AUTO_INSTALL-unset}}" >>"$REVIEW_CALLS"
+case "$*" in
+'which pnpm') printf '%s\\n' '{mise_pnpm}' ;;
+*) exit 1 ;;
+esac''')
+        result = self.run_cleanup('--yes')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(str(store_v11), result.stdout)
+        self.assertIn('offline fallback via mise', result.stdout)
+        self.assertIn('Stores pruned: 1', result.stdout)
+        calls = self.calls.read_text()
+        self.assertIn('fallback-pnpm(11.4.0) --store-dir ' + str(self.stores) + ' store prune', calls)
+        for line in calls.splitlines():
+            if line.startswith('fallback-pnpm('):
+                self.assertIn('network=0 prompt=0 MISE_OFFLINE=1', line)
+            if line.startswith('mise which pnpm'):
+                self.assertIn('offline=1 auto=0 exec=0 not-found=0 task=0', line)
+
+        # (a2) Primary pnpm store path succeeds (v11) while pnpm --version fails
+        # (version-error); fallback picks an installed Homebrew pnpm@12.30.1.
+        self.records.write_text('')
+        self.calls.unlink(missing_ok=True)
+        (self.home / '.local/state/groundwork/pnpm-prune-last-success').unlink(missing_ok=True)
+        self.script(self.bin / 'mise', 'exit 1')
+        repo_ve = self.repository('sworps-version-error', offline=False, pin='12.30.1', generation='v11')
+        proxy = (self.bin / 'pnpm').resolve()
+        self.script(proxy, '''printf 'pnpm %s at %s network=%s prompt=%s\\n' "$*" "$PWD" "${COREPACK_ENABLE_NETWORK:-unset}" "${COREPACK_ENABLE_DOWNLOAD_PROMPT:-unset}" >>"$REVIEW_CALLS"
+case "$*" in
+'store path') sed -n 's/^fixture-store=//p' .npmrc ;;
+--version) echo 'pnpm version unavailable offline' >&2; exit 1 ;;
+*) exit 64 ;;
+esac''')
+        brew_prefix = self.root / 'homebrew/opt/pnpm'
+        brew_pnpm = brew_prefix / 'bin/pnpm'
+        self.make_direct_pnpm(brew_pnpm, '12.30.1', 'v11')
+        self.script(self.bin / 'brew', f'''case "$*" in
+--cache) printf '%s\\n' "$HOME/cache" ;;
+'--prefix pnpm') printf '%s\\n' '{brew_prefix}' ;;
+*) printf 'brew %s\\n' "$*" >>"$REVIEW_CALLS" ;;
+esac''')
+        result_ve = self.run_cleanup('--yes')
+        self.assertEqual(result_ve.returncode, 0, result_ve.stdout + result_ve.stderr)
+        self.assertIn(str(repo_ve), result_ve.stdout)
+        self.assertIn('offline fallback via homebrew', result_ve.stdout)
+        self.assertIn('Stores pruned: 1', result_ve.stdout)
+        calls_ve = self.calls.read_text()
+        self.assertIn('fallback-pnpm(12.30.1) --store-dir ' + str(self.stores) + ' store prune', calls_ve)
+
+    def test_update_all_path_shadow_direct_drift_and_mise_backend_names(self):
+        # (1) update-all PATH shape: Homebrew dir is prepended onto PATH while
+        # GROUNDWORK_PATH_SHADOW_PATH holds the caller's PATH (Corepack ahead of
+        # Homebrew). Corepack is tried first, misses offline, and falls back to
+        # $(brew --prefix)/bin/pnpm (12.27.0) with pnpm's switcher disabled.
+        repo = self.repository('sworps-update-all', offline=True, pin='12.30.1', generation='v11')
+        proxy = (self.bin / 'pnpm').resolve()
+        (self.bin / 'pnpm').unlink()
+        caller_corepack_bin = self.root / 'caller-corepack/bin'
+        caller_corepack_bin.mkdir(parents=True)
+        (caller_corepack_bin / 'pnpm').symlink_to(proxy)
+        brew_root = self.root / 'homebrew-root'
+        brew_bin = brew_root / 'bin/pnpm'
+        self.make_direct_pnpm(brew_bin, '12.27.0', 'v11')
+        self.script(self.bin / 'brew', f'''case "$*" in
+--cache) printf '%s\\n' "$HOME/cache" ;;
+--prefix) printf '%s\\n' '{brew_root}' ;;
+'--prefix pnpm') printf '%s/opt/pnpm\\n' '{brew_root}' ;;
+*) printf 'brew %s\\n' "$*" >>"$REVIEW_CALLS" ;;
+esac''')
+        self.env['GROUNDWORK_PATH_SHADOW_PATH'] = f'{caller_corepack_bin}:{brew_root / "bin"}:/usr/bin:/bin'
+        self.env['PATH'] = f'{brew_root / "bin"}:{caller_corepack_bin}:/usr/bin:/bin'
+        result = self.run_cleanup('--yes')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(str(repo), result.stdout)
+        self.assertIn('offline fallback via homebrew', result.stdout)
+        self.assertIn('Stores pruned: 1', result.stdout)
+        calls = self.calls.read_text()
+        self.assertIn('pnpm store path', calls)
+        self.assertIn('fallback-pnpm(12.27.0) --store-dir ' + str(self.stores) + ' store prune', calls)
+
+        # (2) Genuine caller-PATH launcher drift: a direct 12.27.0 binary is
+        # ahead of Corepack in the user's own PATH (no update-all shadow). The
+        # primary probe runs with pnpm's version switcher disabled (no network
+        # switch via make_direct_pnpm) and refuses on launcher drift.
+        self.calls.unlink(missing_ok=True)
+        (self.home / '.local/state/groundwork/pnpm-prune-last-success').unlink(missing_ok=True)
+        self.env.pop('GROUNDWORK_PATH_SHADOW_PATH', None)
+        self.env['PATH'] = f'{brew_root / "bin"}:{caller_corepack_bin}:/usr/bin:/bin'
+        drift = self.run_cleanup('--yes')
+        self.assertEqual(drift.returncode, 0, drift.stdout + drift.stderr)
+        self.assertIn('pnpm@12.30.1 resolved pnpm 12.27.0; launcher drift, no store was touched', drift.stdout)
+        self.assertIn('no exact pinned repository selected a trusted automatic store', drift.stdout)
+        self.assertNotIn(' store prune', self.calls.read_text())
+
+        # (3) Backend-qualified mise ls entries (e.g. npm:pnpm) are discovered.
+        self.records.write_text('')
+        self.calls.unlink(missing_ok=True)
+        self.env['PATH'] = '/usr/bin:/bin'
+        (self.bin / 'pnpm').symlink_to(proxy)
+        self.repository('sworps-mise-backend', offline=True, pin='12.30.1', generation='v11')
+        mise_dir = self.root / 'mise-installs/npm-pnpm/12.28.0'
+        self.make_direct_pnpm(mise_dir / 'bin/pnpm', '12.28.0', 'v11')
+        self.script(self.bin / 'brew', '''case "$1" in
+--cache) printf '%s\\n' "$HOME/cache" ;;
+*) ;;
+esac''')
+        self.script(self.bin / 'mise', f'''case "$*" in
+'ls --installed pnpm') printf 'Tool      Version\\nnpm:pnpm  12.28.0\\n' ;;
+'where npm:pnpm@12.28.0') printf '%s\\n' '{mise_dir}' ;;
+*) exit 1 ;;
+esac''')
+        result_mise = self.run_cleanup('--yes')
+        self.assertEqual(result_mise.returncode, 0, result_mise.stdout + result_mise.stderr)
+        self.assertIn('offline fallback via mise', result_mise.stdout)
+        self.assertIn('Stores pruned: 1', result_mise.stdout)
+
+    def test_follower_after_failed_leader_fallback_still_resolves_its_own_fallback(self):
+        # Leader a-broken hits Corepack miss and fails fallback for a
+        # repo-specific reason; non-deduped follower b-clean (different
+        # lockfile, same Corepack key) must still run fallback, succeed, and
+        # maintain exact discovery summary accounting.
+        broken = self.repository('a-broken', offline=True, pin='12.30.1', generation='v11')
+        (broken / 'pnpm-lock.yaml').write_text('lockfileVersion: 9\n# broken\n')
+        (broken / '.fallback-fails').touch()
+        clean = self.repository('b-clean', offline=True, pin='12.30.1', generation='v11')
+        (clean / 'pnpm-lock.yaml').write_text('lockfileVersion: 9\n# clean\n')
+        mise_pnpm = self.root / 'mise-installs/pnpm/11.4.0/bin/pnpm'
+        self.make_direct_pnpm(mise_pnpm, '11.4.0', 'v11')
+        self.script(self.bin / 'mise', f'''case "$*" in
+'which pnpm') printf '%s\\n' '{mise_pnpm}' ;;
+*) exit 1 ;;
+esac''')
+        result = self.run_cleanup()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Automatic candidates: 1', result.stdout)
+        self.assertIn(str(clean), result.stdout)
+        self.assertIn('offline fallback via mise', result.stdout)
+        self.assertIn('2 store probes for 2 pinned records; 0 shared in this run, 0 from the result cache, '
+                      '0 known misses reused; complete.', result.stdout)
+
+    def test_js_bundle_pnpm_cjs_accepted_while_shim_and_corepack_trampoline_rejected(self):
+        # (1) Symlinked mise shim and small Corepack wrapper scripts (both
+        # command-name and path-invoked shell/Node trampolines) are rejected.
+        self.repository('sworps-wrapper', offline=True, pin='12.30.1', generation='v11')
+        shim = self.root / 'mise/shims/pnpm'
+        self.script(shim, 'echo 12.30.1')
+        shim_link = self.root / 'alias/pnpm'
+        shim_link.parent.mkdir(parents=True, exist_ok=True)
+        shim_link.symlink_to(shim)
+        self.script(self.bin / 'mise', f'''case "$*" in
+'which pnpm') printf '%s\\n' '{shim_link}' ;;
+*) exit 1 ;;
+esac''')
+        wrapper_prefix = self.root / 'homebrew-wrapper'
+        wrapper_bin = wrapper_prefix / 'bin/pnpm'
+        self.script(self.bin / 'brew', f'''case "$*" in
+--cache) printf '%s\\n' "$HOME/cache" ;;
+'--prefix pnpm') printf '%s\\n' '{wrapper_prefix}' ;;
+*) ;;
+esac''')
+        for body in (
+            'exec corepack pnpm "$@"',
+            'exec /opt/homebrew/bin/corepack pnpm "$@"',
+            'exec node "$basedir/../lib/node_modules/corepack/dist/pnpm.js" "$@"',
+            "import '../lib/node_modules/corepack/dist/pnpm.js'",
+        ):
+            with self.subTest(trampoline=body):
+                self.calls.unlink(missing_ok=True)
+                self.script(wrapper_bin, body)
+                rejected = self.run_cleanup('--yes')
+                self.assertEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
+                self.assertIn('no exact pinned repository selected a trusted automatic store', rejected.stdout)
+                self.assertNotIn(' store prune', self.calls.read_text())
+
+        # (2) A minified single-line pnpm.cjs bundle (> 4096 B) mentioning
+        # 'corepack' OUTSIDE */lib/node_modules/pnpm/* (e.g. mise asdf:pnpm)
+        # is accepted as a direct fallback binary.
+        self.calls.unlink(missing_ok=True)
+        bundle_prefix = self.root / 'mise-installs/pnpm/11.4.0'
+        bundle_target = bundle_prefix / 'bin/pnpm.cjs'
+        self.make_direct_pnpm(bundle_target, '11.4.0', 'v11')
+        bundle_target.write_text(
+            bundle_target.read_text()
+            + '# minified bundle: ' + ('x' * 5000) + " 'corepack' COREPACK_ROOT corepackDownloadOptions\n"
+        )
+        self.script(self.bin / 'mise', f'''case "$*" in
+'which pnpm') printf '%s\\n' '{bundle_target}' ;;
+*) exit 1 ;;
+esac''')
+        self.script(self.bin / 'brew', '''case "$1" in
+--cache) printf '%s\\n' "$HOME/cache" ;;
+*) ;;
+esac''')
+        accepted = self.run_cleanup('--yes')
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        self.assertIn('offline fallback via mise', accepted.stdout)
+        self.assertIn('Stores pruned: 1', accepted.stdout)
+
+    def test_incompatible_installed_pnpm_major_or_store_abi_refuses_safely(self):
+        # (b) Pinned pnpm@12.30.1 (v11 ABI) with only incompatible installed
+        # binaries (mise pnpm@10.5.0 -> v10, Homebrew pnpm@13.0.0 -> v13) must
+        # refuse safely and create no automatic candidate.
+        self.repository('sworps-incompatible', offline=True, pin='12.30.1', generation='v11')
+        mise_pnpm = self.root / 'mise-installs/pnpm/10.5.0/bin/pnpm'
+        self.make_direct_pnpm(mise_pnpm, '10.5.0', 'v10')
+        self.script(self.bin / 'mise', f'''case "$*" in
+'which pnpm') printf '%s\\n' '{mise_pnpm}' ;;
+*) exit 1 ;;
+esac''')
+        brew_prefix = self.root / 'homebrew/opt/pnpm'
+        brew_pnpm = brew_prefix / 'bin/pnpm'
+        self.make_direct_pnpm(brew_pnpm, '13.0.0', 'v13')
+        self.script(self.bin / 'brew', f'''case "$*" in
+--cache) printf '%s\\n' "$HOME/cache" ;;
+'--prefix pnpm') printf '%s\\n' '{brew_prefix}' ;;
+*) printf 'brew %s\\n' "$*" >>"$REVIEW_CALLS" ;;
+esac''')
+        result = self.run_cleanup('--yes')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('incompatible with expected store ABI v11; no automatic candidate was created', result.stdout)
+        self.assertIn('no exact pinned repository selected a trusted automatic store', result.stdout)
+        self.assertNotIn(' store prune', self.calls.read_text())
+
+    def test_no_installed_fallback_pnpm_reports_unavailable_cleanly(self):
+        # (c) Primary pnpm store path succeeds while pnpm --version fails, and
+        # neither mise nor Homebrew has an installed pnpm binary: report
+        # "unavailable" cleanly and create no automatic candidate.
+        self.repository('sworps-no-fallback', offline=False, pin='12.30.1', generation='v11')
+        proxy = (self.bin / 'pnpm').resolve()
+        self.script(proxy, '''printf 'pnpm %s at %s\\n' "$*" "$PWD" >>"$REVIEW_CALLS"
+case "$*" in
+'store path') sed -n 's/^fixture-store=//p' .npmrc ;;
+--version) echo 'version probe failed' >&2; exit 1 ;;
+*) exit 64 ;;
+esac''')
+        result = self.run_cleanup('--yes')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('resolved a store but its pnpm version was unavailable; no automatic candidate was created',
+                      result.stdout)
+        self.assertIn('no exact pinned repository selected a trusted automatic store', result.stdout)
+        self.assertNotIn(' store prune', self.calls.read_text())
+
+def _run_test_method(name):
+    result = unittest.TestResult()
+    OfflineTests(name).run(result)
+    return result
+
+
+def _run_parallel():
+    names = unittest.defaultTestLoader.getTestCaseNames(OfflineTests)
+    priority = {name: index for index, name in enumerate(HEAVY_TESTS_FIRST)}
+    ordered = sorted(names, key=lambda name: (priority.get(name, len(priority)), name))
+    workers = min(4, max(1, os.cpu_count() or 1))
+    started = time.monotonic()
+    tests_run = 0
+    failures = []
+    errors = []
+    skipped = []
+    unexpected_successes = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_run_test_method, name) for name in ordered]
+        for future in as_completed(futures):
+            result = future.result()
+            tests_run += result.testsRun
+            failures.extend(result.failures)
+            errors.extend(result.errors)
+            skipped.extend(result.skipped)
+            unexpected_successes.extend(result.unexpectedSuccesses)
+            if result.errors:
+                sys.stderr.write('E')
+            elif result.failures:
+                sys.stderr.write('F')
+            elif result.skipped:
+                sys.stderr.write('s')
+            else:
+                sys.stderr.write('.')
+            sys.stderr.flush()
+    elapsed = time.monotonic() - started
+    sys.stderr.write('\n')
+    for label, items in (('ERROR', errors), ('FAIL', failures)):
+        for test, traceback_text in items:
+            sys.stderr.write(f'{"=" * 70}\n{label}: {test}\n{"-" * 70}\n{traceback_text}\n')
+    sys.stderr.write(f'{"-" * 70}\nRan {tests_run} tests in {elapsed:.3f}s\n\n')
+    if failures or errors or unexpected_successes:
+        parts = []
+        if failures:
+            parts.append(f'failures={len(failures)}')
+        if errors:
+            parts.append(f'errors={len(errors)}')
+        if unexpected_successes:
+            parts.append(f'unexpected successes={len(unexpected_successes)}')
+        if skipped:
+            parts.append(f'skipped={len(skipped)}')
+        sys.stderr.write(f'FAILED ({", ".join(parts)})\n')
+        return 1
+    if skipped:
+        sys.stderr.write(f'OK (skipped={len(skipped)})\n')
+    else:
+        sys.stderr.write('OK\n')
+    return 0
+
+
 if __name__ == '__main__':
+    if len(sys.argv) == 1:
+        raise SystemExit(_run_parallel())
     unittest.main()

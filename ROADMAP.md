@@ -1,7 +1,7 @@
 # Groundwork Roadmap
 
 Released batch: [**v2.0.0**](https://github.com/jasondockery/groundwork-mac/releases/tag/v2.0.0) aligns terminal shortcuts with Omarchy and
-includes T3 Code Nightly plus Herdr across supported profiles. Review the current
+includes T3 Code Nightly plus Herdr across supported setups. Review the current
 keyboard guide and clear conflicting Raycast global hotkeys before adoption.
 Shared Tailscale guidance and migration preserve existing account/source state.
 The release commit passed CI and hosted Full Linux and macOS validation;

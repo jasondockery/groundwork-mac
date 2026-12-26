@@ -3,17 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="chezmoi keeps the configuration for your environment in one Git repository, and lays those files down in the right places on each supported profile: full…">
+<meta name="description" content="chezmoi keeps the configuration for your environment in one Git repository, and lays those files down in the right places on each supported setup: full Mac…">
 <title>Setup &amp; chezmoi · Groundwork</title>
 <meta property="og:site_name" content="Groundwork">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://jasondockery.github.io/groundwork/setup.html">
 <meta property="og:title" content="Setup &amp; chezmoi · Groundwork">
-<meta property="og:description" content="chezmoi keeps the configuration for your environment in one Git repository, and lays those files down in the right places on each supported profile: full…">
+<meta property="og:description" content="chezmoi keeps the configuration for your environment in one Git repository, and lays those files down in the right places on each supported setup: full Mac…">
 <meta property="og:image" content="https://jasondockery.github.io/groundwork/assets/social-card.png">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Setup &amp; chezmoi · Groundwork">
-<meta name="twitter:description" content="chezmoi keeps the configuration for your environment in one Git repository, and lays those files down in the right places on each supported profile: full…">
+<meta name="twitter:description" content="chezmoi keeps the configuration for your environment in one Git repository, and lays those files down in the right places on each supported setup: full Mac…">
 <meta name="twitter:image" content="https://jasondockery.github.io/groundwork/assets/social-card.png">
 <link rel="canonical" href="https://jasondockery.github.io/groundwork/setup.html">
 <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
@@ -133,7 +133,7 @@
     <div class="content">
       <p class="eyebrow">The system</p>
       <h1>What chezmoi is, and why you run it.</h1>
-      <p class="lead">chezmoi keeps the configuration for your environment in one Git repository, and lays those files down in the right places on each supported profile: full Mac desktop, Linux/WSL terminal layer, or headless container. Understanding it means you can explain, reproduce, and repair the setup instead of treating it as hidden magic.</p>
+      <p class="lead">chezmoi keeps the configuration for your environment in one Git repository, and lays those files down in the right places on each supported setup: full Mac desktop, Linux/WSL terminal layer, or headless container. Understanding it means you can explain, reproduce, and repair the setup instead of treating it as hidden magic.</p>
 
       <h2><span class="hash" aria-hidden="true">#</span>The mental model</h2>
       <p>There are two sides. On one side is a <strong>source repository</strong> — a folder full of your config files, tracked in Git. On the other is your <strong>home directory</strong>, where programs actually look for their settings. chezmoi's whole job is to copy from the first to the second, correctly.</p>
@@ -271,7 +271,7 @@
         <p>On a desktop Mac, a successful update ends with a Karabiner health postflight. An unusually large Core Service footprint or a Karabiner version change prints the observed PID, uptime, RSS, footprint, and compressed memory. A terminal gets <code>Restart Karabiner now? [y/N]</code>; yes invokes the supported restart helper and requires a changed root PID, while Enter or no preserves the service and prints the manual command. A headless or redirected run never restarts it and prints <code>groundwork-karabiner-restart</code> instead. Plain <code>chezmoi update</code>, <code>init</code>, and <code>apply</code> remain configuration operations and do not restart an already-running keyboard service.</p>
         <p>A maintenance failure preserves completed updates, records the failed manager, helper, or Docker scratch lane, exits nonzero, and keeps the shell reminder active until a later repair; pending pnpm repair overrides ordinary cadence. Run <code>update-all</code> again for the normal retry. To retry package-manager maintenance without repeating upgrades, run <code>groundwork-cleanup --yes</code>; it keeps the normal pnpm cadence. Retry only Docker scratch maintenance with <code>groundwork-docker-tidy --yes</code>; a successful direct retry clears its own pending record. If Docker was intentionally removed and the retry is impossible, <code>groundwork-docker-tidy --yes --clear-pending</code> acknowledges only that reminder and preserves an audit note. Use <code>groundwork-cleanup --yes --force</code> only for the exceptional case where you deliberately want to ignore pnpm cadence. Repository dependency installations such as <code>node_modules</code> are not modified. Homebrew <code>autoremove</code> may remove installed orphan formula dependencies, while requested formulae and casks remain. The advanced <code>groundwork-cleanup</code> command reports exact package-manager candidates without changing persistent state. If a package manager was intentionally removed, <code>groundwork-cleanup --yes --clear-pending &lt;stage&gt;</code> acknowledges only its unrepairable reminder and preserves an audit note. <code>update-all --skip-maintenance</code> exists for an exceptional fast refresh, not the normal workflow.</p>
         <p>Existing users receive one migration notice because an old <code>update-all()</code> function already loaded in a terminal can shadow the new executable. Run <code>exec zsh</code> once in those terminals. After that transition, future command updates take effect during <code>update-all</code> itself without another shell reload.</p>
-        <p>AI tools are the fast-moving exception: Claude Code stays on its vendor-supported latest path, while Codex and OpenCode refresh through Homebrew in the visible <code>update-all</code> path.</p>
+        <p>AI tools are the fast-moving exception: Claude Code stays on its vendor-supported latest path, while Codex, OpenCode, and the Antigravity CLI (<code>agy</code>, from <code>antigravity-cli</code>) refresh through Homebrew in the visible <code>update-all</code> path. The Antigravity desktop app updates itself and stays on the existing self-updating cask lane.</p>
       </div>
       <p>To see the other helper commands this setup installs, run <code>groundwork-help</code> or open the <a href="commands.html">Command catalog</a>.</p>
       <p>To see what a change <em>would</em> do before committing to it, ask first:</p>

@@ -4,31 +4,23 @@ import path from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 
-import {
-  checkCompassProjection,
-  COMPASS_SKILL_NAMES,
-} from '../.compass/check-projection.mjs'
+import { inspectCompassProjection } from '../.compass/check-compass.mjs'
 import { generatedLocalSkillAdapters } from './generate-skill-adapters.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const sharedSkills = [...COMPASS_SKILL_NAMES]
 
 // Materialized .agents/skills and .claude/skills content for Compass-managed
-// skills is already fully validated (exact receipt-bound bytes and shape) by
-// checkCompassProjection below. Groundwork-local skills get the same adapter
+// skills is already fully validated (exact lock-bound bytes and shape) by
+// inspectCompassProjection below. Groundwork-local skills get the same adapter
 // treatment via generate-skill-adapters.mjs; verify those bytes here, since
-// nothing else does. .codex/skills is a retired route (Compass's current
-// artifact routes Codex discovery through .agents/skills instead) — its
-// absence is itself the expected, checked state, not an omission.
-function inspectGroundworkAdoption() {
+// nothing else does. .codex/skills is a retired route (Compass routes Codex
+// discovery through .agents/skills instead) — its absence is the expected,
+// checked state.
+function inspectGroundworkAdoption(sharedSkills) {
   const problems = []
   const agents = fs.readFileSync(path.join(root, 'AGENTS.md'), 'utf8')
-  for (const route of ['.compass/COMPASS.md', '.compass/TERMINOLOGY.md']) {
-    if (!agents.includes(route)) problems.push(`AGENTS.md does not route to ${route}`)
-  }
-  const inclusionDispatcher = 'skills/inclusive-product-foundation'
-  if (!agents.includes(inclusionDispatcher)) {
-    problems.push(`AGENTS.md does not route user-facing changes through ${inclusionDispatcher}`)
+  if (!agents.includes('.compass/COMPASS.md')) {
+    problems.push('AGENTS.md does not route to .compass/COMPASS.md')
   }
 
   const skillNames = fs
@@ -57,6 +49,18 @@ function inspectGroundworkAdoption() {
   return problems
 }
 
-if (!checkCompassProjection({ root, additionalProblems: inspectGroundworkAdoption() })) {
+const projection = inspectCompassProjection(root)
+const sharedSkills = projection.lock?.skills ?? []
+const problems = [...projection.problems, ...inspectGroundworkAdoption(sharedSkills)]
+
+if (problems.length > 0) {
+  console.error(
+    `check-compass-adoption: failed (${problems.length} problem${problems.length === 1 ? '' : 's'}):`
+  )
+  for (const problem of problems) console.error(`- ${problem}`)
   process.exitCode = 1
+} else {
+  console.log(
+    `check-compass-adoption: passed (${projection.lock.files.length} files, ${sharedSkills.length} shared skills, commit ${projection.lock.source.commit.slice(0, 12)})`
+  )
 }

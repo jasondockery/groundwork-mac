@@ -33,6 +33,10 @@ if [[ "${GROUNDWORK_UPDATE_SCOPE:-}" == configuration && -x "$installed_t3" ]] &
     exit 0
   fi
 fi
+command -v jq >/dev/null 2>&1 || {
+  echo "jq is required to find the T3 Code Nightly release; apply the Brewfile first." >&2
+  exit 1
+}
 installer="$(mktemp)"
 releases="$(mktemp)"
 release_headers="$(mktemp)"
@@ -88,11 +92,26 @@ for page in 1 2 3 4 5 6 7 8 9 10; do
     printf 'GitHub API returned HTTP %s while finding the T3 Code Nightly release.\n' "$status" >&2
     exit 1
   }
-  t3_release="$(awk -F'"' '/"tag_name": *"v[0-9][^"]*-nightly\.[0-9]+\.[0-9]+"/ { print substr($4, 2); exit }' "$releases")"
+  t3_release="$(jq -r '
+    if type != "array" then error("expected JSON array") else . end
+    | [.[] | objects | .tag_name | strings
+        | select(test("^v[0-9]+(\\.[0-9]+)*-nightly\\.[0-9]+\\.[0-9]+$"))
+      ]
+    | first // ""
+    | sub("^v"; "")
+  ' "$releases")" || {
+    echo "Could not parse the T3 Code releases response from the GitHub API." >&2
+    exit 1
+  }
   [[ -z "$t3_release" ]] || break
-  grep -q '"tag_name"' "$releases" || break
+  jq -e '[.[] | objects | .tag_name | strings] | length > 0' "$releases" >/dev/null || break
 done
 [[ -n "$t3_release" ]] || { echo "No T3 Code Nightly release was found on GitHub." >&2; exit 1; }
+t3_nightly_pattern='^[0-9]+(\.[0-9]+)*-nightly\.[0-9]+\.[0-9]+$'
+[[ "$t3_release" =~ $t3_nightly_pattern ]] || {
+  printf 'Invalid T3 Code Nightly release tag: %s\n' "$t3_release" >&2
+  exit 1
+}
 
 # github.com/releases/download returned HTTP 504 to the official installer
 # (docker-build on 2026-11-08) while api.github.com still served that Nightly.
@@ -178,10 +197,6 @@ install_t3_from_api() {
       return 1
       ;;
   esac
-  command -v jq >/dev/null 2>&1 || {
-    echo "jq is required to install T3 Code from the GitHub API." >&2
-    return 1
-  }
   archive="t3-${t3_release}-${platform}-${arch}.tar.gz"
   t3_home="${T3CODE_HOME:-$HOME/.t3}"
   bin_dir="${T3CODE_INSTALL_BIN_DIR:-$HOME/.local/bin}"

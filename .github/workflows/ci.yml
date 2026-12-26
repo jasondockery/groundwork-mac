@@ -49,7 +49,7 @@ jobs:
 
       - name: Zizmor (SARIF upload)
         id: zizmor-sarif
-        uses: zizmorcore/zizmor-action@53290badfa369cb0bf7ad16342cb62c2fa47ac7b # v0.8.0
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           persona: pedantic
           # This repository does not have GitHub code scanning enabled. Keep
@@ -71,7 +71,7 @@ jobs:
       - name: Zizmor (gate)
         id: zizmor-gate
         if: ${{ always() }}
-        uses: zizmorcore/zizmor-action@53290badfa369cb0bf7ad16342cb62c2fa47ac7b # v0.8.0
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           persona: pedantic
           advanced-security: false
@@ -177,7 +177,7 @@ jobs:
         run: test -f core/browser/brave.json
 
       - name: Install repository Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
 
@@ -246,7 +246,7 @@ jobs:
           filter: blob:none
 
       - name: Install repository Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
 
@@ -308,7 +308,7 @@ jobs:
           persist-credentials: false
 
       - name: Install repository Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
 
@@ -366,7 +366,7 @@ jobs:
           persist-credentials: false
 
       - name: Install repository Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
 
@@ -531,13 +531,40 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Classify image inputs
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          started="$(date +%s)"
+          python3 -B scripts/check-docker-build-affected \
+            --event "$EVENT_NAME" \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+          echo "seconds=$(( $(date +%s) - started ))" >>"$GITHUB_OUTPUT"
+
+      - name: Dockerfile static check
+        id: dockerfile-static
+        if: ${{ steps.classify.outputs.should_build == 'false' }}
+        run: |
+          started="$(date +%s)"
+          python3 -B scripts/check-docker-build-affected --static-check
+          echo "seconds=$(( $(date +%s) - started ))" >>"$GITHUB_OUTPUT"
 
       - name: Begin BuildKit setup timing
         id: buildkit-start
+        if: ${{ steps.classify.outputs.should_build != 'false' }}
         run: echo "epoch=$(date +%s)" >>"$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         id: buildkit
+        if: ${{ steps.classify.outputs.should_build != 'false' }}
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Record BuildKit setup timing
@@ -549,14 +576,17 @@ jobs:
 
       - name: Declare scratch lifecycle metadata
         id: scratch
+        if: ${{ steps.classify.outputs.should_build != 'false' }}
         run: echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >>"$GITHUB_OUTPUT"
 
       - name: Begin image-build timing
         id: build-start
+        if: ${{ steps.classify.outputs.should_build != 'false' }}
         run: echo "epoch=$(date +%s)" >>"$GITHUB_OUTPUT"
 
       - name: Build amd64 image
         id: image-build
+        if: ${{ steps.classify.outputs.should_build != 'false' }}
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         env:
           DOCKER_BUILD_SUMMARY: "false"
@@ -577,7 +607,11 @@ jobs:
           cache-from: type=gha
           # PRs read the default-branch cache; exporting each PR's full image
           # duplicated minutes of transfer without seeding later PR builds.
-          cache-to: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && 'type=gha,mode=max' || '' }}
+          # Because `outputs` above disables compression for the local
+          # `docker load`, force zstd compression on the cache export so
+          # BuildKit does not upload multi-gigabyte uncompressed blobs that
+          # blow past the 10 GB GHA cache quota and evict base layers (#17).
+          cache-to: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && 'type=gha,mode=max,compression=zstd,force-compression=true' || '' }}
           secrets: |
             github_token=${{ github.token }}
 
@@ -590,7 +624,7 @@ jobs:
 
       - name: Smoke test and dispose exact image ID
         id: smoke
-        if: ${{ always() && steps.image-build.outcome == 'success' }}
+        if: ${{ always() && steps.classify.outputs.should_build != 'false' && steps.image-build.outcome == 'success' }}
         run: |
           set -o pipefail
           started="$(date +%s)"
@@ -604,6 +638,12 @@ jobs:
         if: ${{ always() }}
         env:
           JOB_STARTED_EPOCH: ${{ steps.job-start.outputs.epoch }}
+          CLASSIFY_OUTCOME: ${{ steps.classify.outcome }}
+          CLASSIFY_SECONDS: ${{ steps.classify.outputs.seconds }}
+          SHOULD_BUILD: ${{ steps.classify.outputs.should_build }}
+          CLASSIFY_REASON: ${{ steps.classify.outputs.reason }}
+          STATIC_OUTCOME: ${{ steps.dockerfile-static.outcome }}
+          STATIC_SECONDS: ${{ steps.dockerfile-static.outputs.seconds }}
           BUILDKIT_OUTCOME: ${{ steps.buildkit.outcome }}
           BUILDKIT_SECONDS: ${{ steps.buildkit-time.outputs.seconds }}
           BUILD_OUTCOME: ${{ steps.image-build.outcome }}
@@ -622,49 +662,74 @@ jobs:
               *) echo failed ;;
             esac
           }
-          buildkit_result="$(phase_result "$BUILDKIT_OUTCOME")"
-          build_result="$(phase_result "$BUILD_OUTCOME")"
-          smoke_result="$(phase_result "$SMOKE_OUTCOME")"
-          buildkit_reason=''
-          build_reason=''
-          smoke_reason=''
-          [ "$BUILDKIT_OUTCOME" != skipped ] || buildkit_reason='BuildKit setup did not start'
-          [ "$BUILD_OUTCOME" != skipped ] || build_reason='BuildKit setup did not pass'
-          [ "$SMOKE_OUTCOME" != skipped ] || smoke_reason='image build did not pass'
-          {
-            printf 'BuildKit setup\t%s\t%s\t%s\n' "${BUILDKIT_SECONDS:-0}" "$buildkit_result" "$buildkit_reason"
-            printf 'Image build and load\t%s\t%s\t%s\n' "${BUILD_SECONDS:-0}" "$build_result" "$build_reason"
-            printf 'Smoke and exact-ID disposal\t%s\t%s\t%s\n' "${SMOKE_SECONDS:-0}" "$smoke_result" "$smoke_reason"
-          } >"$RUNNER_TEMP/docker-build-phases.tsv"
-          cleanup_proof=failed
-          versions=unavailable
-          if [ -f "$RUNNER_TEMP/smoke-versions.txt" ]; then
-            if [ -n "$IMAGE_ID" ] && grep -qF "removed image $IMAGE_ID" "$RUNNER_TEMP/smoke-versions.txt"; then
-              cleanup_proof=passed
+          if [ "$CLASSIFY_OUTCOME" = success ] && [ "$SHOULD_BUILD" = false ]; then
+            classify_result="$(phase_result "$CLASSIFY_OUTCOME")"
+            static_result="$(phase_result "$STATIC_OUTCOME")"
+            static_reason=''
+            [ "$STATIC_OUTCOME" != skipped ] || static_reason='Dockerfile static check did not run'
+            {
+              printf 'Image input classification\t%s\t%s\t\n' "${CLASSIFY_SECONDS:-0}" "$classify_result"
+              printf 'Dockerfile static check\t%s\t%s\t%s\n' "${STATIC_SECONDS:-0}" "$static_result" "$static_reason"
+            } >"$RUNNER_TEMP/docker-build-phases.tsv"
+            result=passed
+            [ "$STATIC_OUTCOME" = success ] || result=failed
+            {
+              printf 'Build scope\tskipped on unaffected PR\n'
+              printf 'Classification\t%s\n' "${CLASSIFY_REASON:-no image inputs changed}"
+              printf 'Dockerfile static check\t%s\n' "$static_result"
+            } >"$RUNNER_TEMP/docker-build-facts.tsv"
+            receipt_scope="verify unaffected PR skips image build safely and passes Dockerfile static check"
+            receipt_proof_type="affected-input classification and Dockerfile static check"
+            receipt_cache_state="not-applicable"
+          else
+            buildkit_result="$(phase_result "$BUILDKIT_OUTCOME")"
+            build_result="$(phase_result "$BUILD_OUTCOME")"
+            smoke_result="$(phase_result "$SMOKE_OUTCOME")"
+            buildkit_reason=''
+            build_reason=''
+            smoke_reason=''
+            [ "$BUILDKIT_OUTCOME" != skipped ] || buildkit_reason='BuildKit setup did not start'
+            [ "$BUILD_OUTCOME" != skipped ] || build_reason='BuildKit setup did not pass'
+            [ "$SMOKE_OUTCOME" != skipped ] || smoke_reason='image build did not pass'
+            {
+              printf 'BuildKit setup\t%s\t%s\t%s\n' "${BUILDKIT_SECONDS:-0}" "$buildkit_result" "$buildkit_reason"
+              printf 'Image build and load\t%s\t%s\t%s\n' "${BUILD_SECONDS:-0}" "$build_result" "$build_reason"
+              printf 'Smoke and exact-ID disposal\t%s\t%s\t%s\n' "${SMOKE_SECONDS:-0}" "$smoke_result" "$smoke_reason"
+            } >"$RUNNER_TEMP/docker-build-phases.tsv"
+            cleanup_proof=failed
+            versions=unavailable
+            if [ -f "$RUNNER_TEMP/smoke-versions.txt" ]; then
+              if [ -n "$IMAGE_ID" ] && grep -qF "removed image $IMAGE_ID" "$RUNNER_TEMP/smoke-versions.txt"; then
+                cleanup_proof=passed
+              fi
+              versions="$(awk '/^(ripgrep|NVIM|tmux|mise|uv|zoxide|atuin|starship|lazygit|delta|eza|sesh)/ { printf "%s%s", separator, $0; separator="; " }' "$RUNNER_TEMP/smoke-versions.txt")"
+              [ -n "$versions" ] || versions=unavailable
             fi
-            versions="$(awk '/^(ripgrep|NVIM|tmux|mise|uv|zoxide|atuin|starship|lazygit|delta|eza|sesh)/ { printf "%s%s", separator, $0; separator="; " }' "$RUNNER_TEMP/smoke-versions.txt")"
-            [ -n "$versions" ] || versions=unavailable
+            result=passed
+            for outcome in "$BUILDKIT_OUTCOME" "$BUILD_OUTCOME" "$SMOKE_OUTCOME"; do
+              [ "$outcome" = success ] || result=failed
+            done
+            [ "$cleanup_proof" = passed ] || result=failed
+            {
+              printf 'Target platform\tlinux/amd64\n'
+              printf 'Classification\t%s\n' "${CLASSIFY_REASON:-always build}"
+              printf 'GHA cache\timport and export configured; exact reuse remains in the action log\n'
+              printf 'Image digest\t%s\n' "${IMAGE_DIGEST:-unavailable}"
+              printf 'Image ID\t%s\n' "${IMAGE_ID:-unavailable}"
+              printf 'Exact-ID cleanup\t%s\n' "$cleanup_proof"
+              printf 'Smoke-tested versions\t%s\n' "$versions"
+            } >"$RUNNER_TEMP/docker-build-facts.tsv"
+            receipt_scope="build, load, smoke, and dispose the exact amd64 Groundwork image"
+            receipt_proof_type="container build and installed-tool smoke proof"
+            receipt_cache_state="unavailable"
           fi
-          result=passed
-          for outcome in "$BUILDKIT_OUTCOME" "$BUILD_OUTCOME" "$SMOKE_OUTCOME"; do
-            [ "$outcome" = success ] || result=failed
-          done
-          [ "$cleanup_proof" = passed ] || result=failed
-          {
-            printf 'Target platform\tlinux/amd64\n'
-            printf 'GHA cache\timport and export configured; exact reuse remains in the action log\n'
-            printf 'Image digest\t%s\n' "${IMAGE_DIGEST:-unavailable}"
-            printf 'Image ID\t%s\n' "${IMAGE_ID:-unavailable}"
-            printf 'Exact-ID cleanup\t%s\n' "$cleanup_proof"
-            printf 'Smoke-tested versions\t%s\n' "$versions"
-          } >"$RUNNER_TEMP/docker-build-facts.tsv"
           scripts/write-ci-receipt \
             --output "$RUNNER_TEMP/groundwork-job-docker-build.json" \
             --summary "$GITHUB_STEP_SUMMARY" \
             --receipt-kind ci-job \
             --title "Docker image" \
             --result "$result" \
-            --scope "build, load, smoke, and dispose the exact amd64 Groundwork image" \
+            --scope "$receipt_scope" \
             --platform-os linux \
             --platform-image "${ImageOS:-ubuntu-26.04}" \
             --platform-arch "$RUNNER_ARCH" \
@@ -673,8 +738,8 @@ jobs:
             --started-epoch "$JOB_STARTED_EPOCH" \
             --phase-file "$RUNNER_TEMP/docker-build-phases.tsv" \
             --fact-file "$RUNNER_TEMP/docker-build-facts.tsv" \
-            --proof-type "container build and installed-tool smoke proof" \
-            --cache-state unavailable \
+            --proof-type "$receipt_proof_type" \
+            --cache-state "$receipt_cache_state" \
             --local-equivalent "scripts/verify-docker-image --purpose local-proof" \
             --inspect "gh run view $GITHUB_RUN_ID"
           [ "$result" = passed ]

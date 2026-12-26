@@ -335,6 +335,12 @@ skip_platform_only_check() {
 }
 
 fail() {
+  # Disarm the suite TERM trap before exit triggers the EXIT trap. On bash 3.2,
+  # a pending TERM can run between exit and the first line of report_and_cleanup,
+  # abandoning the receipt if the first TERM was consumed inside a sourced
+  # bounded runner's swapped trap.
+  validation_terminating=1
+  trap '' TERM
   fail_reason="$1"
   echo "$1" >&2
   exit 1
@@ -541,8 +547,7 @@ report_and_cleanup() {
   local platform_label platform_arch budget_state report_failed tree_changed
   local passed_count skipped_count failed_count cancelled_count source_observation_complete tree_summary
   local canonical_checks_expected canonical_checks_observed
-  # A second TERM (the supervisor signals the whole group once) must not cut
-  # this receipt-writing cleanup short.
+  # A late or external TERM must not cut this receipt-writing cleanup short.
   trap '' TERM
   if [[ "$status" -ne 0 && -z "$fail_reason" ]]; then
     fail_reason="line $failed_line exited $status: $failed_command"
@@ -792,13 +797,13 @@ PY
   exit "$status"
 }
 trap 'report_and_cleanup "$?" "$LINENO" "$BASH_COMMAND"' EXIT
-# The hard-deadline supervisor stops the suite with TERM. Bash's default TERM
-# action exits without running the EXIT trap, which would lose the receipt and
-# leave the concurrent maintenance group running; exit through it instead.
-# A deadline delivers TERM twice (the group signal and the supervisor's
-# forwarded copy). macOS bash 3.2 can run this trap again while the EXIT trap
-# is starting, and a second exit there would abandon the receipt, so only the
-# first TERM acts, and none acts once report_and_cleanup has started.
+# The hard-deadline supervisor stops the suite with a single group TERM. Bash's
+# default TERM action exits without running the EXIT trap, which would lose the
+# receipt and leave the concurrent maintenance group running; exit through it
+# instead. Guard against any late or external second TERM: macOS bash 3.2 can
+# run this trap while the EXIT trap is starting, and a second exit there would
+# abandon the receipt, so only the first TERM acts, and none acts once fail or
+# report_and_cleanup has started.
 validation_terminating=0
 trap 'if [[ "$validation_terminating" -eq 0 ]]; then
   validation_terminating=1
@@ -1240,20 +1245,54 @@ line_number() {
 
 validate_static_foundation() {
   check "common developer setup and Docker configuration merge"
-  python3 -B scripts/test-common-setup
-  python3 -B scripts/test-brave-browser
-  python3 -B scripts/test-remote-desktop
-  python3 -B tests/test_imessage_gateway.py
-  python3 -B tests/test_spotlight_exclusions.py
-  python3 -B tests/test_stay_awake.py
-  python3 -B tests/test_local_inference.py
-  python3 -B tests/test_git_filter_repo.py
-  python3 -B tests/test_claude_code_owner.py
-  python3 -B tests/test_claude_auto_handover.py
-  python3 -B tests/test_commit_identity_guard.py
-  python3 -B tests/test_core_pin.py
-  python3 -B tests/test_disk_tidy.py
-  python3 -B tests/test_ci_install_linux_tools.py
+  python3 -B - <<'PY'
+import concurrent.futures
+import os
+import subprocess
+import sys
+
+scripts = [
+    "scripts/test-common-setup",
+    "scripts/test-brave-browser",
+    "scripts/test-remote-desktop",
+    "tests/test_imessage_gateway.py",
+    "tests/test_spotlight_exclusions.py",
+    "tests/test_stay_awake.py",
+    "tests/test_local_inference.py",
+    "tests/test_antigravity.py",
+    "tests/test_rex.py",
+    "tests/test_git_filter_repo.py",
+    "tests/test_claude_code_owner.py",
+    "tests/test_claude_auto_handover.py",
+    "tests/test_t3_indexeddb_doctor.py",
+    "tests/test_commit_identity_guard.py",
+    "tests/test_github_https_credentials.py",
+    "tests/test_zshenv_guard.py",
+    "tests/test_core_pin.py",
+    "tests/test_disk_tidy.py",
+    "tests/test_ci_install_linux_tools.py",
+    "tests/test_docker_build_affected.py",
+    "tests/test_syncthing_obsidian.py",
+]
+
+def run_one(path: str) -> tuple[str, int, str, str]:
+    proc = subprocess.run(["python3", "-B", path], capture_output=True, text=True, check=False)
+    return path, proc.returncode, proc.stdout, proc.stderr
+
+workers = max(1, min(4, os.cpu_count() or 1))
+failed = False
+with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+    for path, code, out, err in pool.map(run_one, scripts):
+        if code != 0:
+            failed = True
+            sys.stderr.write(f"=== FAILED ({code}): {path} ===\n")
+            if out:
+                sys.stderr.write(out)
+            if err:
+                sys.stderr.write(err)
+if failed:
+    raise SystemExit(1)
+PY
 
   local canonical_rows canonical_expected canonical_observed
 
@@ -2189,9 +2228,28 @@ EOF
     "$brew_output_fixture/cask-metadata-malformed.json" \
     "$brew_output_fixture/cask-expected" \
     "$brew_output_fixture/vendor-updater-casks.txt" \
-    "$brew_output_fixture/cask-malformed.tsv" >/dev/null 2>&1; then
+    "$brew_output_fixture/cask-malformed.tsv" \
+    >"$brew_output_fixture/cask-malformed.out" \
+    2>"$brew_output_fixture/cask-malformed.err"; then
     fail "incomplete Homebrew cask metadata was accepted"
   fi
+  grep -qF 'ordinary-outdated: auto_updates is missing' \
+    "$brew_output_fixture/cask-malformed.err" \
+    || fail "malformed cask metadata error did not name the offending cask and field"
+  jq '.casks[0].installed = 123' "$brew_output_fixture/cask-metadata.json" \
+    >"$brew_output_fixture/bad-installed-meta.json"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/bad-installed-meta.json" \
+    "$brew_output_fixture/cask-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/bad-installed.tsv" \
+    >"$brew_output_fixture/bad-installed.out" \
+    2>"$brew_output_fixture/bad-installed.err"; then
+    fail "non-string non-null installed field was accepted"
+  fi
+  grep -qF 'ordinary-outdated: installed is number' \
+    "$brew_output_fixture/bad-installed.err" \
+    || fail "non-string installed error did not name the offending cask and field"
   jq '.casks[0].artifacts = [{"app":["Bad|Name.app"]}]' \
     "$brew_output_fixture/cask-metadata.json" \
     >"$brew_output_fixture/bad-app-metadata.json"
@@ -2199,8 +2257,220 @@ EOF
     "$brew_output_fixture/bad-app-metadata.json" \
     "$brew_output_fixture/cask-expected" \
     "$brew_output_fixture/vendor-updater-casks.txt" \
-    "$brew_output_fixture/cask-hostile-app.tsv" >/dev/null 2>&1; then
+    "$brew_output_fixture/cask-hostile-app.tsv" \
+    >"$brew_output_fixture/cask-hostile-app.out" \
+    2>"$brew_output_fixture/cask-hostile-app.err"; then
     fail "an ambiguous cask app-bundle delimiter entered the typed receipt"
+  fi
+  grep -qF 'ordinary-outdated: artifacts.app has invalid bundle name' \
+    "$brew_output_fixture/cask-hostile-app.err" \
+    || fail "bad app-bundle metadata error did not name the offending cask and field"
+  : >"$brew_output_fixture/empty-meta.json"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/empty-meta.json" \
+    "$brew_output_fixture/cask-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/empty-meta.tsv" \
+    >"$brew_output_fixture/empty-meta.out" \
+    2>"$brew_output_fixture/empty-meta.err"; then
+    fail "empty Homebrew cask metadata file was accepted"
+  fi
+  grep -qF 'Homebrew returned incomplete or malformed cask metadata' \
+    "$brew_output_fixture/empty-meta.err" \
+    || fail "empty cask metadata file was not reported as incomplete or malformed"
+  grep -qF 'metadata: expected single JSON object (got 0 documents)' \
+    "$brew_output_fixture/empty-meta.err" \
+    || fail "empty cask metadata error did not report 0 documents"
+  jq '.casks[0].artifacts = ["not-an-object"]' \
+    "$brew_output_fixture/cask-metadata.json" \
+    >"$brew_output_fixture/non-object-artifact-meta.json"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/non-object-artifact-meta.json" \
+    "$brew_output_fixture/cask-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/non-object-artifact.tsv" \
+    >"$brew_output_fixture/non-object-artifact.out" \
+    2>"$brew_output_fixture/non-object-artifact.err"; then
+    fail "non-object artifact entry was accepted"
+  fi
+  grep -qF 'ordinary-outdated: artifacts has non-object entry' \
+    "$brew_output_fixture/non-object-artifact.err" \
+    || fail "non-object artifact error did not name the offending cask and field"
+
+  # A cask whose Caskroom entry lost its version directory reports
+  # "installed": null. Classify it as a skipped review item so unrelated
+  # formulae and casks can still upgrade, while preserving strict validation
+  # for genuinely malformed fields.
+  cat >"$brew_output_fixture/installed-null-meta.json" <<'EOF'
+{
+  "formulae": [],
+  "casks": [
+    {"token":"codex","installed":null,"version":"0.1.0","sha256":"sha","auto_updates":false,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[]},
+    {"token":"ordinary-outdated","installed":"1.0","version":"1.1","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[]}
+  ]
+}
+EOF
+  printf '%s\n' codex ordinary-outdated >"$brew_output_fixture/installed-null-expected"
+  gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/installed-null-meta.json" \
+    "$brew_output_fixture/installed-null-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/installed-null.tsv" \
+    || fail "a cask with installed: null aborted classification"
+  grep -qx $'codex\treview\tbroken-caskroom\tnull\t0.1.0\t' \
+    "$brew_output_fixture/installed-null.tsv" \
+    || fail "a cask with installed: null was not classified as review/broken-caskroom"
+  grep -qx $'ordinary-outdated\teligible\tordinary\t1.0\t1.1\t' \
+    "$brew_output_fixture/installed-null.tsv" \
+    || fail "an unrelated outdated cask was not kept eligible alongside an installed: null cask"
+
+  # A cask whose declared .app bundle is missing has a broken Caskroom entry
+  # and must be classified as review/broken-caskroom instead of entering
+  # consent or current lanes, while casks with present .app bundles (including
+  # custom --appdir, subdirectory, renamed, or subdirectory-source targets),
+  # disabled/deprecated casks, and non-app (pkg/font/CLI) casks keep their
+  # normal classification.
+  mkdir -p \
+    "$brew_output_fixture/apps-check/Present.app" \
+    "$brew_output_fixture/apps-check/Utilities/UtilApp.app" \
+    "$brew_output_fixture/apps-check/Bitcoin Core.app" \
+    "$brew_output_fixture/apps-check/Airfoil.app" \
+    "$brew_output_fixture/apps-check/Airfoil Satellite.app" \
+    "$brew_output_fixture/user-apps-check/VLC.app"
+  missing_app_dir="$(cd "$brew_output_fixture/apps-check" && pwd -P)"
+  user_app_dir="$(cd "$brew_output_fixture/user-apps-check" && pwd -P)"
+  cat >"$brew_output_fixture/missing-app-meta.json" <<EOF
+{
+  "formulae": [],
+  "casks": [
+    {"token":"discord","installed":"0.0.422","version":"0.0.429","sha256":"sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Discord.app"]},{"uninstall":[{"launchctl":["com.hnc.Discord"]}]}]},
+    {"token":"present-priv","installed":"1.0","version":"1.1","sha256":"sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Present.app"]},{"uninstall":[{"launchctl":["com.example.present"]}]}]},
+    {"token":"current-missing","installed":"2.0","version":"2.0","sha256":"sha","auto_updates":false,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Missing.app"]}]},
+    {"token":"user-appdir","installed":"3.0.20","version":"3.0.21","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[{"app":["VLC.app"],"target":"$user_app_dir/VLC.app"}]},
+    {"token":"user-appdir-missing","installed":"3.0.20","version":"3.0.21","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[{"app":["Absent.app"],"target":"$user_app_dir/Absent.app"}]},
+    {"token":"subdir-target","installed":"1.0","version":"1.1","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[{"app":["UtilApp.app",{"target":"Utilities/UtilApp.app"}],"target":"/Applications/Utilities/UtilApp.app"}]},
+    {"token":"renamed-target","installed":"1.0","version":"1.0","sha256":"sha","auto_updates":false,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Bitcoin-Qt.app",{"target":"Bitcoin Core.app"}],"target":"/Applications/Bitcoin Core.app"}]},
+    {"token":"subdir-source","installed":"1.0","version":"1.1","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[{"app":["Airfoil/Airfoil Satellite.app"],"target":"/Applications/Airfoil Satellite.app"},{"app":["Airfoil/Airfoil.app"],"target":"/Applications/Airfoil.app"}]},
+    {"token":"disabled-missing","installed":"1.0","version":"1.1","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":true,"artifacts":[{"app":["Disabled.app"]}]},
+    {"token":"deprecated-missing","installed":"1.0","version":"1.0","sha256":"sha","auto_updates":false,"pinned":false,"outdated":false,"deprecated":true,"disabled":false,"artifacts":[{"app":["Deprecated.app"]}]},
+    {"token":"pkg-only","installed":"1.0","version":"1.1","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[{"pkg":["Some.pkg"]}]},
+    {"token":"font-only","installed":"1.0","version":"1.0","sha256":"sha","auto_updates":false,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"font":["Example.ttf"]}]},
+    {"token":"cli-only","installed":"1.0","version":"1.1","sha256":"sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[]}
+  ]
+}
+EOF
+  printf '%s\n' discord present-priv current-missing user-appdir user-appdir-missing \
+    subdir-target renamed-target subdir-source disabled-missing deprecated-missing \
+    pkg-only font-only cli-only \
+    >"$brew_output_fixture/missing-app-expected"
+  gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/missing-app-meta.json" \
+    "$brew_output_fixture/missing-app-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/missing-app.tsv" \
+    "$missing_app_dir" \
+    || fail "cask classification with applications_dir failed"
+  grep -qx $'discord\treview\tbroken-caskroom\t0.0.422\t0.0.429\tDiscord.app' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a privileged cask missing its .app bundle was not classified as review/broken-caskroom"
+  grep -qx $'present-priv\tconsent\tself-updating+privileged-replacement\t1.0\t1.1\tPresent.app' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a privileged cask with a present .app bundle lost its consent classification"
+  grep -qx $'current-missing\treview\tbroken-caskroom\t2.0\t2.0\tMissing.app' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a current cask missing its .app bundle was not classified as review/broken-caskroom"
+  grep -qxF "$(printf 'user-appdir\teligible\tordinary\t3.0.20\t3.0.21\t%s/VLC.app' "$user_app_dir")" \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a cask installed outside /Applications via target was falsely flagged broken-caskroom"
+  grep -qxF "$(printf 'user-appdir-missing\treview\tbroken-caskroom\t3.0.20\t3.0.21\t%s/Absent.app' "$user_app_dir")" \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a cask missing its custom-appdir target bundle was not classified as review/broken-caskroom"
+  grep -qx $'subdir-target\teligible\tordinary\t1.0\t1.1\t/Applications/Utilities/UtilApp.app' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a cask installed in a subdirectory target was falsely flagged broken-caskroom"
+  grep -qx $'renamed-target\tcurrent\tordinary\t1.0\t1.0\t/Applications/Bitcoin Core.app' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a cask with a renamed target bundle was falsely flagged broken-caskroom"
+  grep -qx $'subdir-source\teligible\tordinary\t1.0\t1.1\t/Applications/Airfoil Satellite.app|/Applications/Airfoil.app' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a cask with subdirectory-source app artifacts failed classification"
+  grep -qx $'disabled-missing\tdisabled\tdisabled\t1.0\t1.1\tDisabled.app' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a disabled cask missing its .app bundle was overwritten with broken-caskroom"
+  grep -qx $'deprecated-missing\tdeprecated\tdeprecated\t1.0\t1.0\tDeprecated.app' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a deprecated cask missing its .app bundle was overwritten with broken-caskroom"
+  grep -qx $'pkg-only\teligible\tordinary\t1.0\t1.1\t' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a pkg-only cask was affected by the missing-app check"
+  grep -qx $'font-only\tcurrent\tordinary\t1.0\t1.0\t' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a font-only cask was affected by the missing-app check"
+  grep -qx $'cli-only\teligible\tordinary\t1.0\t1.1\t' \
+    "$brew_output_fixture/missing-app.tsv" \
+    || fail "a cask with no .app artifacts was affected by the missing-app check"
+  jq '.casks[3].artifacts = [{"app":["VLC.app"],"target":"/Applications/../etc/VLC.app"}]' \
+    "$brew_output_fixture/missing-app-meta.json" \
+    >"$brew_output_fixture/bad-target-meta.json"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/bad-target-meta.json" \
+    "$brew_output_fixture/missing-app-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/bad-target.tsv" \
+    "$missing_app_dir" >/dev/null 2>&1; then
+    fail "an unsafe app target path with traversal was accepted"
+  fi
+  jq '.casks[3].artifacts = [{"app":[],"target":"/Applications/VLC.app"}]' \
+    "$brew_output_fixture/missing-app-meta.json" \
+    >"$brew_output_fixture/empty-app-meta.json"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/empty-app-meta.json" \
+    "$brew_output_fixture/missing-app-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/empty-app.tsv" \
+    "$missing_app_dir" >/dev/null 2>&1; then
+    fail "an empty artifacts.app array was accepted"
+  fi
+  jq '.casks[3].artifacts = [{"app":null,"target":"/Applications/VLC.app"}]' \
+    "$brew_output_fixture/missing-app-meta.json" \
+    >"$brew_output_fixture/null-app-meta.json"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/null-app-meta.json" \
+    "$brew_output_fixture/missing-app-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/null-app.tsv" \
+    "$missing_app_dir" >/dev/null 2>&1; then
+    fail "a non-array artifacts.app value was accepted"
+  fi
+  jq '.casks[3].artifacts = [{"app":["VLC.app"],"target":"/Applications/VLC.app\n"}]' \
+    "$brew_output_fixture/missing-app-meta.json" \
+    >"$brew_output_fixture/newline-target-meta.json"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/newline-target-meta.json" \
+    "$brew_output_fixture/missing-app-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/newline-target.tsv" \
+    "$missing_app_dir" >/dev/null 2>&1; then
+    fail "an app target path with a trailing newline was accepted"
+  fi
+  jq '.casks[3].artifacts = [{"app":["../Escape.app"]}]' \
+    "$brew_output_fixture/missing-app-meta.json" \
+    >"$brew_output_fixture/traversal-source-meta.json"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/traversal-source-meta.json" \
+    "$brew_output_fixture/missing-app-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/traversal-source.tsv" \
+    "$missing_app_dir" >/dev/null 2>&1; then
+    fail "an app source path with traversal was accepted"
+  fi
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/missing-app-meta.json" \
+    "$brew_output_fixture/missing-app-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/missing-app-bad-dir.tsv" \
+    "relative/Applications" >/dev/null 2>&1; then
+    fail "a relative applications_dir was accepted by gw_brew_classify_cask_metadata"
   fi
   printf '%s\n' ordinary-outdated >"$brew_output_fixture/cask-wrong-set"
   if gw_brew_classify_cask_metadata \
@@ -2217,6 +2487,56 @@ EOF
     "$brew_output_fixture/vendor-updater-casks.txt" \
     "$brew_output_fixture/cask-hostile.tsv" >/dev/null 2>&1; then
     fail "an injection-like managed cask token was accepted"
+  fi
+
+  cat >"$brew_output_fixture/cask-renamed-metadata.json" <<'EOF'
+{
+  "formulae": [],
+  "casks": [
+    {"token":"grok-build-app","old_tokens":["cursor"],"installed":"1.0","version":"1.1","sha256":"sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Cursor.app"]}]}
+  ]
+}
+EOF
+  printf '%s\n' cursor grok-build-app >"$brew_output_fixture/cask-renamed-both"
+  gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/cask-renamed-metadata.json" \
+    "$brew_output_fixture/cask-renamed-both" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/cask-renamed-both.tsv" \
+    || fail "renamed cask with both old and canonical tokens did not classify"
+  grep -qx $'grok-build-app\tauto-check\ttargeted-greedy-auto-updates\t1.0\t1.1\tCursor.app' \
+    "$brew_output_fixture/cask-renamed-both.tsv" \
+    || fail "renamed cask classification did not emit canonical token"
+
+  printf '%s\n' cursor >"$brew_output_fixture/cask-renamed-old-only"
+  gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/cask-renamed-metadata.json" \
+    "$brew_output_fixture/cask-renamed-old-only" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/cask-renamed-old-only.tsv" \
+    || fail "renamed cask with only old token did not classify"
+  grep -qx $'grok-build-app\tauto-check\ttargeted-greedy-auto-updates\t1.0\t1.1\tCursor.app' \
+    "$brew_output_fixture/cask-renamed-old-only.tsv" \
+    || fail "renamed cask old-only classification did not emit canonical token"
+
+  printf '%s\n' cursor grok-build-app extra-unlisted >"$brew_output_fixture/cask-renamed-extra"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/cask-renamed-metadata.json" \
+    "$brew_output_fixture/cask-renamed-extra" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/cask-renamed-extra.tsv" >/dev/null 2>&1; then
+    fail "extra expected token outside .token and .old_tokens was accepted"
+  fi
+
+  jq '.casks[0].old_tokens = ["cursor;touch-owned"]' \
+    "$brew_output_fixture/cask-renamed-metadata.json" \
+    >"$brew_output_fixture/renamed-malformed-old.json"
+  if gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/renamed-malformed-old.json" \
+    "$brew_output_fixture/cask-renamed-both" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/renamed-malformed-old.tsv" >/dev/null 2>&1; then
+    fail "malformed old_tokens entry was accepted"
   fi
 
   check "explicit application adoption safety"
@@ -3092,7 +3412,7 @@ SH
   cat >"$update_all_home/.config/homebrew/Brewfile" <<'EOF'
 brew "git"
 cask "ghostty"
-mas "Anybox", id: 1593408455
+mas "Sample App", id: 900000001
 EOF
   # Redirect every inherited XDG_* name into the fixture home. HOME alone does
   # not: groundwork-cleanup trusts $XDG_DATA_HOME/pnpm/store, so a host value
@@ -3339,6 +3659,12 @@ case "${1:-}" in
         docker-desktop)
           printf '%s' '{"token":"docker-desktop","installed":"4.85.0,235549","version":"4.86.0,236216","sha256":"fixture-sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"uninstall":[{"launchctl":["com.docker.helper"],"delete":["/Library/PrivilegedHelperTools/com.docker.vmnetd"]}]}]}'
           ;;
+        discord)
+          printf '%s' '{"token":"discord","installed":"0.0.422","version":"0.0.429","sha256":"fixture-sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Discord.app"]},{"uninstall":[{"launchctl":["com.hnc.Discord"],"delete":["/Library/PrivilegedHelperTools/com.hnc.Discord"]}]}]}'
+          ;;
+        vlc)
+          printf '{"token":"vlc","installed":"3.0.20","version":"3.0.21","sha256":"fixture-sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[{"app":["VLC.app"],"target":"%s"}]}' "${BREW_VLC_TARGET:-/Applications/VLC.app}"
+          ;;
         chatgpt)
           printf '%s' '{"token":"chatgpt","installed":"1.0.0","version":"1.1.0","sha256":"fixture-sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["ChatGPT.app"]},{"uninstall":[{"quit":["com.openai.codex"]}]}]}'
           ;;
@@ -3382,14 +3708,25 @@ case "${1:-}" in
           printf '%s' '{"token":"privileged-outdated","installed":"1.0.0","version":"1.1.0","sha256":"fixture-sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":[{"uninstall":[{"launchctl":["fixture.helper"]}]}]}'
           ;;
         *)
+          installed_null=0
+          for null_token in ${BREW_INSTALLED_NULL_CASKS-}; do
+            if [[ "$null_token" == "$token" ]]; then
+              installed_null=1
+            fi
+          done
           pkg_artifact='[]'
           for pkg_token in ${BREW_PKG_CASKS-}; do
             if [[ "$pkg_token" == "$token" ]]; then
               pkg_artifact='[{"pkg":["Fixture.pkg",{}]}]'
             fi
           done
-          printf '{"token":"%s","installed":"1.0.0","version":"1.1.0","sha256":"fixture-sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":%s}' \
-            "$token" "$pkg_artifact"
+          if [[ "$installed_null" -eq 1 ]]; then
+            printf '{"token":"%s","installed":null,"version":"1.1.0","sha256":"fixture-sha","auto_updates":false,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":%s}' \
+              "$token" "$pkg_artifact"
+          else
+            printf '{"token":"%s","installed":"1.0.0","version":"1.1.0","sha256":"fixture-sha","auto_updates":false,"pinned":false,"outdated":true,"deprecated":false,"disabled":false,"artifacts":%s}' \
+              "$token" "$pkg_artifact"
+          fi
           ;;
       esac
     done
@@ -4900,11 +5237,26 @@ EOF
   # expensive self-updating and version-latest lanes. Multiple apps must enter
   # one exact-token command; a current self-updating app must stay out, while
   # no-checksum and deprecated casks remain visible review outcomes.
+  dynamic_apps="$update_all_fixture/DynamicApplications"
+  mkdir -p \
+    "$dynamic_apps/ChatGPT.app" \
+    "$dynamic_apps/Cursor.app" \
+    "$dynamic_apps/Claude.app" \
+    "$dynamic_apps/Obsidian.app" \
+    "$dynamic_apps/Self Current.app" \
+    "$dynamic_apps/Brave Browser.app" \
+    "$dynamic_apps/Google Chrome.app" \
+    "$dynamic_apps/Google Chrome Beta.app" \
+    "$dynamic_apps/Unknown Vendor.app" \
+    "$dynamic_apps/Disabled.app" \
+    "$dynamic_apps/Codex.app"
+  dynamic_apps="$(cd "$dynamic_apps" && pwd -P)"
   rm -f "$update_all_stamp"
   : >"$update_all_log"
   dynamic_exit=0
   HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
     NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    GROUNDWORK_APPLICATIONS_DIR="$dynamic_apps" \
     BREW_CASKS='ghostty chatgpt cursor claude obsidian self-current brave-browser google-chrome google-chrome@beta unknown-vendor disabled-cask latest-cask codex-app' \
     BREW_AUTO_OUTDATED='chatgpt cursor claude obsidian' \
     BREW_LATEST_OUTDATED='latest-cask' \
@@ -4986,8 +5338,9 @@ EOF
   : >"$update_all_log"
   HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
     NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    GROUNDWORK_APPLICATIONS_DIR="$dynamic_apps" \
     BREW_CASKS='ghostty chatgpt cursor' BREW_AUTO_OUTDATED='chatgpt cursor' \
-    BREW_RUNNING_COMMANDS="$GROUNDWORK_APPLICATIONS_DIR/Cursor.app/Contents/MacOS/Cursor --reuse-window" \
+    BREW_RUNNING_COMMANDS="$dynamic_apps/Cursor.app/Contents/MacOS/Cursor --reuse-window" \
     FAKE_PLATFORM=darwin "$update_all_fixture/darwin-runner" \
     >"$update_all_fixture/darwin-running-cask-default" 2>&1 \
     || fail "the default app-quit invocation failed"
@@ -5002,14 +5355,15 @@ EOF
   : >"$update_all_log"
   HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
     NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    GROUNDWORK_APPLICATIONS_DIR="$dynamic_apps" \
     BREW_CASKS='ghostty chatgpt cursor' BREW_AUTO_OUTDATED='chatgpt cursor' \
-    BREW_RUNNING_COMMANDS="$GROUNDWORK_APPLICATIONS_DIR/Cursor.app/Contents/MacOS/Cursor --reuse-window" \
+    BREW_RUNNING_COMMANDS="$dynamic_apps/Cursor.app/Contents/MacOS/Cursor --reuse-window" \
     BREW_PS_TRACE_FILE="$update_all_fixture/running-cask-ps.trace" \
     FAKE_PLATFORM=darwin "$update_all_fixture/darwin-runner" --no-app-quit \
     >"$update_all_fixture/darwin-running-cask" 2>&1 \
     || fail "deferring one running cask failed the otherwise safe update"
   diff -u <(printf '%s\n%s\n' 'args=-axo command=' \
-    "running=$GROUNDWORK_APPLICATIONS_DIR/Cursor.app/Contents/MacOS/Cursor --reuse-window") \
+    "running=$dynamic_apps/Cursor.app/Contents/MacOS/Cursor --reuse-window") \
     "$update_all_fixture/running-cask-ps.trace" \
     || fail "the running-cask fixture did not exercise the production ps snapshot seam"
   grep -qxF \
@@ -5030,6 +5384,34 @@ EOF
   grep -qF 'SUCCESS · 1 DEFERRED-RUNNING' \
     "$update_all_fixture/darwin-running-cask" \
     || fail "running-app deferral was conflated with updater failure"
+
+  # --no-app-quit must also defer a running app installed outside /Applications
+  # via artifacts[].target while unrelated casks still upgrade.
+  user_target_apps="$update_all_fixture/UserTargetApps"
+  mkdir -p "$user_target_apps/VLC.app"
+  user_target_apps="$(cd "$user_target_apps" && pwd -P)"
+  rm -f "$update_all_stamp"
+  : >"$update_all_log"
+  HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
+    NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    BREW_VLC_TARGET="$user_target_apps/VLC.app" \
+    BREW_CASKS='ghostty vlc' \
+    BREW_RUNNING_COMMANDS="$user_target_apps/VLC.app/Contents/MacOS/VLC --fixture" \
+    FAKE_PLATFORM=darwin "$update_all_fixture/darwin-runner" --no-app-quit \
+    >"$update_all_fixture/darwin-running-cask-target" 2>&1 \
+    || fail "deferring a running app installed outside /Applications failed"
+  grep -qxF \
+    'brew upgrade --cask --require-sha --no-quit ghostty auto=1 casks=unset hb-color=unset' \
+    "$update_all_log" \
+    || fail "deferring a custom-target running app blocked an unrelated cask"
+  assert_not_contains '^brew upgrade .*vlc' "$update_all_log" \
+    "a running app installed outside /Applications entered --no-app-quit brew upgrade"
+  grep -qF 'Groundwork deferred-running: vlc is open and was not upgraded.' \
+    "$update_all_fixture/darwin-running-cask-target" \
+    || fail "a running app installed outside /Applications was not reported as deferred"
+  grep -qF 'SUCCESS · 1 DEFERRED-RUNNING' \
+    "$update_all_fixture/darwin-running-cask-target" \
+    || fail "custom-target running-app deferral was not summarized as deferred-running"
 
   # Privileged replacement metadata is only relevant when an update is due.
   # Current AppCleaner, Karabiner, and Zoom equivalents must be quiet/current.
@@ -5228,13 +5610,13 @@ EOF
   mas_xcode_264='{"trackId":497799835,"trackName":"Xcode","version":"26.4"}'
   mas_xcode_265='{"trackId":497799835,"trackName":"Xcode","version":"26.5"}'
   mas_xcode_outdated='{"trackId":497799835,"trackName":"Xcode","version":"26.4","newVersion":"26.5"}'
-  mas_anybox_10='{"trackId":1593408455,"trackName":"Anybox (Research)","version":"1.0"}'
-  mas_anybox_11='{"trackId":1593408455,"trackName":"Anybox (Research)","version":"1.1"}'
-  mas_anybox_outdated='{"trackId":1593408455,"trackName":"Anybox (Research)","version":"1.0","newVersion":"1.1"}'
-  mas_installed_both="$mas_xcode_264"$'\n'"$mas_anybox_10"
-  mas_outdated_both="$mas_xcode_outdated"$'\n'"$mas_anybox_outdated"
-  mas_updated_both="$mas_xcode_265"$'\n'"$mas_anybox_11"
-  mas_partial_both="$mas_xcode_264"$'\n'"$mas_anybox_11"
+  mas_sample_10='{"trackId":900000001,"trackName":"Sample App (Research)","version":"1.0"}'
+  mas_sample_11='{"trackId":900000001,"trackName":"Sample App (Research)","version":"1.1"}'
+  mas_sample_outdated='{"trackId":900000001,"trackName":"Sample App (Research)","version":"1.0","newVersion":"1.1"}'
+  mas_installed_both="$mas_xcode_264"$'\n'"$mas_sample_10"
+  mas_outdated_both="$mas_xcode_outdated"$'\n'"$mas_sample_outdated"
+  mas_updated_both="$mas_xcode_265"$'\n'"$mas_sample_11"
+  mas_partial_both="$mas_xcode_264"$'\n'"$mas_sample_11"
 
   # JSON is a reviewed mas 7.x interface, not an ambient assumption about an
   # arbitrary older or future CLI. An unsupported major and a malformed JSON
@@ -5330,11 +5712,11 @@ EOF
     "$update_all_log" \
     || fail "sudo password input was not owned by the foreground terminal process group"
   grep -qxF 'sudo -n mas update 497799835' "$update_all_log"
-  grep -qxF 'sudo -n mas update 1593408455' "$update_all_log"
+  grep -qxF 'sudo -n mas update 900000001' "$update_all_log"
   grep -qxF 'mas update 497799835' "$update_all_log" \
     || fail "Xcode was not updated by its exact discovered ID"
-  grep -qxF 'mas update 1593408455' "$update_all_log" \
-    || fail "Anybox was not updated by its exact discovered ID"
+  grep -qxF 'mas update 900000001' "$update_all_log" \
+    || fail "Sample App was not updated by its exact discovered ID"
   [[ "$(grep -c '^mas outdated --json --inaccurate$' "$update_all_log")" -eq 2 ]] \
     || fail "MAS inventory and verification did not use the exact non-downloading query"
   assert_not_contains '^mas outdated --json --accurate$' "$update_all_log" \
@@ -5377,7 +5759,7 @@ EOF
     || fail "the authorization timeout left its owned child running"
   assert_not_contains '^mas update 497799835$' "$update_all_log" \
     "timed-out authorization reached the first MAS mutation"
-  if ! grep -qxF 'mas update 1593408455' "$update_all_log"; then
+  if ! grep -qxF 'mas update 900000001' "$update_all_log"; then
     cat "$update_all_fixture/darwin-mas-auth-timeout" >&2
     cat "$update_all_log" >&2
     fail "timed-out authorization suppressed the next exact MAS app"
@@ -5443,7 +5825,7 @@ EOF
   ! kill -0 "$mas_owned_pid" 2>/dev/null \
     || fail "the MAS timeout left its owned child process running"
   grep -qxF 'mas update 497799835' "$update_all_log"
-  grep -qxF 'mas update 1593408455' "$update_all_log" \
+  grep -qxF 'mas update 900000001' "$update_all_log" \
     || fail "one hung App Store app suppressed the next exact app"
   grep -qF 'Mac App Store update: Xcode (ID 497799835; deadline 1s)' \
     "$update_all_fixture/darwin-mas-timeout" \
@@ -5506,7 +5888,7 @@ EOF
     "$update_all_fixture/work-laptop-sanitized" \
     || fail "the silent MAS journey omitted exact authenticated elapsed progress"
   grep -qF 'Mac App Store timed out: 1' "$update_all_fixture/work-laptop-sanitized"
-  grep -qxF 'mas update 1593408455' "$update_all_log" \
+  grep -qxF 'mas update 900000001' "$update_all_log" \
     || fail "the silent MAS timeout suppressed the next exact App Store app"
   grep -qxF 'previous-success' "$update_all_stamp" \
     || fail "the sanitized partial failure replaced the prior success timestamp"
@@ -6022,7 +6404,7 @@ PY
   grep -qF 'Mac App Store failed: 1' "$update_all_fixture/darwin-mas-partial-failure"
   grep -qF 'Mac App Store verified updated: 1' \
     "$update_all_fixture/darwin-mas-partial-failure"
-  grep -qxF 'mas update 1593408455' "$update_all_log" \
+  grep -qxF 'mas update 900000001' "$update_all_log" \
     || fail "a failed App Store app suppressed the next exact app"
   rm -f "$update_all_home"/.mas-updated-*
 
@@ -6063,7 +6445,7 @@ PY
   mas_foreign_exit=0
   HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
     NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
-    MAS_INSTALLED="$mas_xcode_264" MAS_OUTDATED="$mas_anybox_outdated" \
+    MAS_INSTALLED="$mas_xcode_264" MAS_OUTDATED="$mas_sample_outdated" \
     FAKE_PLATFORM=darwin "$update_all_fixture/darwin-runner" \
     >"$update_all_fixture/darwin-mas-foreign-id" 2>&1 || mas_foreign_exit=$?
   [[ "$mas_foreign_exit" -eq 1 ]] \
@@ -6774,7 +7156,7 @@ EOF
   : >"$update_all_log"
   HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
     NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
-    BREW_CASKS='ghostty docker-desktop' \
+    BREW_CASKS='ghostty docker-desktop' BREW_AUTO_OUTDATED='docker-desktop' \
     FAKE_PLATFORM=darwin "$update_all_fixture/darwin-runner" \
     >"$update_all_fixture/darwin-privileged-cask-review" 2>&1 \
     || fail "a review-only privileged cask failed the otherwise safe update"
@@ -6883,13 +7265,120 @@ EOF
   assert_not_contains 'brew upgrade .*docker-desktop' "$update_all_log" \
     "an unrecognized answer was treated as consent"
 
+  # Homebrew 7 regression (#191): a self-updating+privileged-replacement cask
+  # whose .app bundle is missing from /Applications must be reported as
+  # broken-caskroom with repair/removal hints and must never prompt [y/N] or
+  # record Owner-authorized.
+  discord_missing_apps="$update_all_fixture/DiscordMissingApps"
+  mkdir -p "$discord_missing_apps"
+  discord_missing_apps="$(cd "$discord_missing_apps" && pwd -P)"
+  rm -f "$update_all_stamp"
+  : >"$update_all_log"
+  if ! run_fixture_pty "$update_all_fixture/darwin-discord-missing-app" \
+    "$update_all_fixture/pty-consent-yes" env \
+    HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
+    NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    GROUNDWORK_APPLICATIONS_DIR="$discord_missing_apps" \
+    BREW_FORMULAE='' BREW_CASKS='discord' BREW_AUTO_OUTDATED='' \
+    FAKE_PLATFORM=darwin "$update_all_fixture/darwin-runner"; then
+    cat "$update_all_fixture/darwin-discord-missing-app" >&2
+    fail "a missing .app bundle on a privileged cask failed the update"
+  fi
+  grep -qF "Groundwork review: discord has a broken Caskroom entry (declared app bundle missing; 0.0.422 installed, 0.0.429 available in Homebrew) and was skipped." \
+    "$update_all_fixture/darwin-discord-missing-app" \
+    || fail "missing .app bundle was not reported as broken-caskroom"
+  grep -qF 'brew reinstall --cask discord' \
+    "$update_all_fixture/darwin-discord-missing-app" \
+    || fail "missing .app bundle omitted brew reinstall guidance"
+  grep -qF 'brew uninstall --cask --force discord' \
+    "$update_all_fixture/darwin-discord-missing-app" \
+    || fail "missing .app bundle omitted brew uninstall --force guidance"
+  assert_not_contains 'Upgrade these apps now' \
+    "$update_all_fixture/darwin-discord-missing-app" \
+    "missing .app bundle still prompted [y/N] for privileged consent"
+  grep -qF 'Owner-authorized        0 privileged cask(s) you approved this run' \
+    "$update_all_fixture/darwin-discord-missing-app" \
+    || fail "missing .app bundle recorded an owner-authorized count"
+  grep -qF 'Homebrew casks          1 unresolved/privileged item(s) named above' \
+    "$update_all_fixture/darwin-discord-missing-app" \
+    || fail "missing .app bundle was not counted in Homebrew cask review"
+  grep -qF 'SUCCESS · 1 OWNER-REVIEW ITEM(S)' \
+    "$update_all_fixture/darwin-discord-missing-app" \
+    || fail "missing .app bundle was not summarized as owner review"
+  assert_not_contains '^brew upgrade .*discord' "$update_all_log" \
+    "missing .app bundle entered brew upgrade"
+
+  # Homebrew 7 regression (#191): when the .app bundle exists and already
+  # self-updated in place (Caskroom 0.0.422 != 0.0.429, but brew outdated
+  # --cask --greedy-auto-updates returns empty), update-all must not prompt
+  # [y/N] or record Owner-authorized, and must count the cask as Current.
+  discord_present_apps="$update_all_fixture/DiscordPresentApps"
+  mkdir -p "$discord_present_apps/Discord.app"
+  discord_present_apps="$(cd "$discord_present_apps" && pwd -P)"
+  rm -f "$update_all_stamp"
+  : >"$update_all_log"
+  if ! run_fixture_pty "$update_all_fixture/darwin-discord-self-updated" \
+    "$update_all_fixture/pty-consent-yes" env \
+    HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
+    NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    GROUNDWORK_APPLICATIONS_DIR="$discord_present_apps" \
+    BREW_FORMULAE='' BREW_CASKS='discord' BREW_AUTO_OUTDATED='' \
+    FAKE_PLATFORM=darwin "$update_all_fixture/darwin-runner"; then
+    cat "$update_all_fixture/darwin-discord-self-updated" >&2
+    fail "a self-updated-in-place privileged cask failed the update"
+  fi
+  assert_not_contains 'Upgrade these apps now' \
+    "$update_all_fixture/darwin-discord-self-updated" \
+    "a self-updated-in-place privileged cask prompted [y/N]"
+  assert_not_contains 'broken Caskroom|unresolved/privileged item' \
+    "$update_all_fixture/darwin-discord-self-updated" \
+    "a self-updated-in-place privileged cask produced review noise"
+  grep -qF 'Owner-authorized        0 privileged cask(s) you approved this run' \
+    "$update_all_fixture/darwin-discord-self-updated" \
+    || fail "a self-updated-in-place privileged cask recorded an owner-authorized count"
+  grep -qF 'Current                 1' \
+    "$update_all_fixture/darwin-discord-self-updated" \
+    || fail "a self-updated-in-place privileged cask was not counted as current"
+  assert_not_contains '^brew upgrade .*discord' "$update_all_log" \
+    "a self-updated-in-place privileged cask entered brew upgrade"
+
+  # Contrast: when the .app bundle exists AND Homebrew does report it outdated
+  # under --greedy-auto-updates, consent is still offered and authorized runs
+  # upgrade it.
+  rm -f "$update_all_stamp"
+  : >"$update_all_log"
+  if ! run_fixture_pty "$update_all_fixture/darwin-discord-outdated-consent" \
+    "$update_all_fixture/pty-consent-yes" env \
+    HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
+    NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    GROUNDWORK_APPLICATIONS_DIR="$discord_present_apps" \
+    BREW_FORMULAE='' BREW_CASKS='discord' BREW_AUTO_OUTDATED='discord' \
+    FAKE_PLATFORM=darwin "$update_all_fixture/darwin-runner"; then
+    cat "$update_all_fixture/darwin-discord-outdated-consent" >&2
+    fail "a genuinely outdated self-updating privileged cask failed consent upgrade"
+  fi
+  grep -qF 'Upgrade these apps now? [y/N]' \
+    "$update_all_fixture/darwin-discord-outdated-consent" \
+    || fail "a genuinely outdated self-updating privileged cask was not offered for consent"
+  grep -qF 'discord 0.0.422 -> 0.0.429 (self-updating+privileged-replacement)' \
+    "$update_all_fixture/darwin-discord-outdated-consent" \
+    || fail "a genuinely outdated self-updating privileged cask omitted its version summary"
+  grep -qF 'Owner-authorized        1 privileged cask(s) you approved this run' \
+    "$update_all_fixture/darwin-discord-outdated-consent" \
+    || fail "a genuinely outdated self-updating privileged cask did not record owner authorization"
+  grep -qF 'brew upgrade --cask --require-sha --greedy-auto-updates discord' \
+    "$update_all_log" \
+    || fail "a genuinely outdated self-updating privileged cask did not run brew upgrade"
+
   mv "$update_all_fixture/Brewfile.before-privileged-cask" \
     "$update_all_home/.config/homebrew/Brewfile"
 
   # Missing or malformed metadata fails before brew upgrade, preserves the old
-  # success timestamp, and cannot silently widen the candidate set.
+  # success timestamp, cannot silently widen the candidate set, and does not
+  # write or point to a 0-byte homebrew-upgrade-latest.log.
   printf 'previous-success\n' >"$update_all_stamp"
-  rm -f "$update_all_home"/.mas-updated-*
+  rm -f "$update_all_home"/.mas-updated-* \
+    "$update_all_home/.local/state/groundwork/logs/homebrew-upgrade-latest.log"
   : >"$update_all_log"
   update_all_status=0
   run_fixture_pty "$update_all_fixture/darwin-cask-metadata-failure" \
@@ -6911,8 +7400,74 @@ EOF
     "Homebrew inventory failure continued into later mutating maintenance"
   grep -qF 'no cask upgrade was attempted' \
     "$update_all_fixture/darwin-cask-metadata-failure"
+  grep -qF 'brew upgrade did not run' \
+    "$update_all_fixture/darwin-cask-metadata-failure" \
+    || fail "pre-upgrade Homebrew failure did not report that brew upgrade did not run"
+  assert_not_contains 'homebrew-upgrade-latest\.log' \
+    "$update_all_fixture/darwin-cask-metadata-failure" \
+    "pre-upgrade Homebrew failure pointed at a 0-byte upgrade log"
+  test ! -e "$update_all_home/.local/state/groundwork/logs/homebrew-upgrade-latest.log" \
+    || fail "pre-upgrade Homebrew failure created an empty homebrew-upgrade-latest.log"
   grep -qxF 'previous-success' "$update_all_stamp"
   rm -f "$update_all_home"/.mas-updated-*
+
+  # A cask with "installed": null (broken Caskroom entry) is skipped with
+  # actionable guidance naming the cask, while unrelated formulae and casks
+  # still upgrade and maintenance still completes.
+  rm -f "$update_all_stamp"
+  : >"$update_all_log"
+  HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
+    NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    FAKE_PLATFORM=darwin BREW_CASKS="codex ghostty" BREW_INSTALLED_NULL_CASKS="codex" \
+    "$update_all_fixture/darwin-runner" \
+    >"$update_all_fixture/darwin-cask-installed-null" 2>&1 \
+    || {
+      cat "$update_all_fixture/darwin-cask-installed-null" >&2
+      fail "a cask with installed: null aborted unrelated Homebrew upgrades"
+    }
+  grep -qF 'Groundwork review: codex has a broken Caskroom entry (installed is null; 1.1.0 available in Homebrew) and was skipped.' \
+    "$update_all_fixture/darwin-cask-installed-null" \
+    || fail "installed: null diagnostic did not name codex and the null installed field"
+  grep -qF 'brew reinstall --cask codex' \
+    "$update_all_fixture/darwin-cask-installed-null" \
+    || fail "installed: null diagnostic omitted brew reinstall guidance"
+  grep -qF 'brew uninstall --cask --force codex' \
+    "$update_all_fixture/darwin-cask-installed-null" \
+    || fail "installed: null diagnostic omitted brew uninstall --force guidance"
+  grep -qxF 'brew upgrade --formula git auto=1 casks=unset hb-color=unset' \
+    "$update_all_log" \
+    || fail "unrelated formula did not upgrade alongside an installed: null cask"
+  grep -qxF 'brew upgrade --cask --require-sha ghostty auto=1 casks=unset hb-color=unset' \
+    "$update_all_log" \
+    || fail "unrelated cask did not upgrade alongside an installed: null cask"
+  assert_not_contains '^brew upgrade .*codex' "$update_all_log" \
+    "a cask with installed: null was passed to brew upgrade"
+  grep -qF '1 OWNER-REVIEW ITEM(S)' \
+    "$update_all_fixture/darwin-cask-installed-null" \
+    || fail "a skipped installed: null cask was omitted from the owner-review summary"
+
+  # When no eligible packages are outdated, brew upgrade never runs and the
+  # summary must not point at an empty homebrew-upgrade-latest.log.
+  rm -f "$update_all_stamp" \
+    "$update_all_home/.local/state/groundwork/logs/homebrew-upgrade-latest.log"
+  : >"$update_all_log"
+  HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
+    NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    GROUNDWORK_APPLICATIONS_DIR="$dynamic_apps" \
+    FAKE_PLATFORM=darwin BREW_FORMULA_OUTDATED="" BREW_CASKS="self-current" \
+    "$update_all_fixture/darwin-runner" \
+    >"$update_all_fixture/darwin-no-upgrade-log" 2>&1 \
+    || {
+      cat "$update_all_fixture/darwin-no-upgrade-log" >&2
+      fail "an up-to-date Homebrew run failed"
+    }
+  assert_not_contains '^brew upgrade' "$update_all_log" \
+    "brew upgrade ran even though no packages were outdated"
+  assert_not_contains 'homebrew-upgrade-latest\.log' \
+    "$update_all_fixture/darwin-no-upgrade-log" \
+    "summary pointed at homebrew-upgrade-latest.log when brew upgrade never ran"
+  test ! -e "$update_all_home/.local/state/groundwork/logs/homebrew-upgrade-latest.log" \
+    || fail "an up-to-date Homebrew run created an empty homebrew-upgrade-latest.log"
 
   # An interrupted/half-installed cask can quit the old app successfully, find
   # an unexpected app inside the old Caskroom, emit Error:, then purge the new
@@ -9385,6 +9940,10 @@ case "\$PWD" in
     version=10.1.0
     store="$cleanup_fixture/stores/v11"
     ;;
+  */repo-shared-v11)
+    version=12.1.0
+    store="$cleanup_fixture/stores/v11"
+    ;;
   */false-marker)
     printf 'false marker queried\n' >>"\$GROUNDWORK_TEST_LOG"
     version=13.0.0
@@ -9404,7 +9963,10 @@ case "\$PWD" in
     ;;
 esac
 if [[ -n "\$explicit_store_base" && "\$version" != "unavailable" ]]; then
-  store="\$explicit_store_base/v\${version%%.*}"
+  case "\${version%%.*}" in
+    11 | 12) store="\$explicit_store_base/v11" ;;
+    *) store="\$explicit_store_base/v\${version%%.*}" ;;
+  esac
 fi
 if [[ "\${1:-}" == "--version" ]]; then
   [[ "\${PNPM_VERSION_OBSERVE_STATUS:-0}" == "0" ]] || exit "\$PNPM_VERSION_OBSERVE_STATUS"
@@ -9909,20 +10471,45 @@ EOF
   rm -f "$cleanup_home/.local/state/groundwork/update-all-pending/mac-app-store" \
     "$cleanup_home/.local/state/groundwork/update-all-pending/homebrew-upgrade"
 
-  # One canonical store selected by different pnpm majors is review-only. The
-  # unrelated trusted v10 store remains eligible.
+  # pnpm 11 and 12 intentionally share the v11 store ABI, so mixed 11/12
+  # repositories selecting v11 remain eligible for automatic maintenance and
+  # deterministically use the highest exact pin.
+  mkdir -p "$cleanup_code/repo-shared-v11"
+  git -C "$cleanup_code/repo-shared-v11" init -q
+  printf '{"packageManager":"pnpm@12.1.0"}\n' >"$cleanup_code/repo-shared-v11/package.json"
+  env "${cleanup_env[@]}" "$cleanup_command" >"$cleanup_fixture/shared-v11"
+  assert_not_contains 'conflicting pnpm' "$cleanup_fixture/shared-v11" \
+    "compatible pnpm 11 and 12 selectors sharing v11 were refused as conflicting"
+  grep -qF 'Automatic candidates: 2' "$cleanup_fixture/shared-v11" \
+    || fail "compatible pnpm 11 and 12 selectors sharing v11 must remain an automatic candidate"
+  grep -qF "Representative: $cleanup_code/repo-shared-v11" "$cleanup_fixture/shared-v11" \
+    || fail "compatible pnpm 11 and 12 selectors must choose the highest exact pin deterministically"
+  grep -qF "Also selected by: $cleanup_code/repo-b (pnpm 11.2.0)" "$cleanup_fixture/shared-v11" \
+    || fail "the report must list pnpm 11 repositories sharing v11 with pnpm 12"
+  : >"$cleanup_log"
+  env "${cleanup_env[@]}" "$cleanup_command" --yes --force >/dev/null
+  [[ "$(grep -c '^pnpm store prune' "$cleanup_log")" -eq 2 ]] \
+    || fail "compatible pnpm 11 and 12 selectors sharing v11 were not pruned automatically"
+  grep -qE '^pnpm store prune version=12\.1\.0 store=.*/stores/v11 base=.*/stores pwd=.*/code/repo-shared-v11 net=0$' \
+    "$cleanup_log" \
+    || fail "shared v11 store must prune through the deterministic highest compatible pin"
+  mv "$cleanup_code/repo-shared-v11" "$cleanup_fixture/repo-shared-v11.hidden"
+
+  # One canonical store selected by pnpm majors with incompatible store ABIs
+  # (v10 vs v11) is review-only. The unrelated trusted v10 store remains
+  # eligible.
   mkdir -p "$cleanup_code/repo-conflict"
   git -C "$cleanup_code/repo-conflict" init -q
   printf '{"packageManager":"pnpm@10.1.0"}\n' >"$cleanup_code/repo-conflict/package.json"
   env "${cleanup_env[@]}" "$cleanup_command" >"$cleanup_fixture/conflicting-majors"
-  grep -qF 'conflicting pnpm majors (10,11)' "$cleanup_fixture/conflicting-majors" \
-    || fail "same-store conflicting pnpm majors were not refused"
+  grep -qF 'conflicting pnpm store versions (v10,v11) from majors (10,11)' "$cleanup_fixture/conflicting-majors" \
+    || fail "same-store conflicting pnpm store versions were not refused"
   grep -qF 'Automatic candidates: 1' "$cleanup_fixture/conflicting-majors" \
     || fail "a conflicting store suppressed an unrelated trusted candidate"
   : >"$cleanup_log"
   env "${cleanup_env[@]}" "$cleanup_command" --yes --force >/dev/null
   [[ "$(grep -c '^pnpm store prune' "$cleanup_log")" -eq 1 ]] \
-    || fail "a conflicting pnpm-major store was pruned automatically"
+    || fail "a conflicting pnpm-store-version store was pruned automatically"
   grep -qF "store=$cleanup_fixture/stores/v10" "$cleanup_log"
   mv "$cleanup_code/repo-conflict" "$cleanup_fixture/repo-conflict.hidden"
 
@@ -10446,6 +11033,8 @@ EOF
   # bound starts, so a deadline or grace measured with -ge ends early every run.
   /bin/bash scripts/test-maintenance-runner \
     || fail "the shared bounded runner ended a declared deadline or grace early"
+  /bin/bash scripts/test-brew-cancel-grace \
+    || fail "the Homebrew cancellation grace ended early on a whole-second clock boundary"
   /bin/bash scripts/test-mas-auth-deadline \
     || fail "Mac App Store authorization ended a 1s deadline on the clock boundary"
 
@@ -11863,6 +12452,20 @@ EOF
     [[ ! -e "$gc_focus_noop/apply-log" ]] \
       || fail "focused no-op transaction must not invoke apply"
 
+    # An invalid stored release_posture falls back to the retired *-preview
+    # preset just as home/.chezmoi.toml.tmpl does, so requesting preview is
+    # already active and becomes a no-op.
+    gc_focus_invalid_preview="$gc_focus/invalid-posture-preview"
+    write_gc_focus_config "$gc_focus_invalid_preview" "sideways" false false '    profile_preset = "personal-preview"'
+    gc_focus_sock="$(run_gc_focus_session "$gc_focus_invalid_preview")"
+    await_gc_output "$gc_focus_sock" "$gc_focus_invalid_preview/out" 'No changes to apply.' 1 \
+      "focused invalid-posture preview transaction did not finish within ten seconds"
+    tmux -L "$gc_focus_sock" kill-server 2>/dev/null || true
+    grep -aqF 'No changes to apply.' "$gc_focus_invalid_preview/out" \
+      || fail "invalid stored release_posture with profile_preset=personal-preview must resolve to preview"
+    [[ ! -e "$gc_focus_invalid_preview/apply-log" ]] \
+      || fail "invalid stored release_posture preview no-op must not invoke apply"
+
     # EOF is non-consent and leaves the configuration byte-for-byte unchanged.
     gc_focus_eof="$gc_focus/eof"
     write_gc_focus_config "$gc_focus_eof" current false false
@@ -12975,7 +13578,7 @@ EOF
 ✘ Cask chatgpt (26.715.31925)
 Error: Download failed on Cask 'chatgpt' with message: curl: (92) HTTP/2 stream 1 was not closed cleanly: PROTOCOL_ERROR (err 1)
 ✔︎ Cask zed (1.11.3)
-✘ Cask whatsapp (26.28.22)
+✘ Cask discord (0.0.340)
 ✘ Bottle atuin (18.17.1)
 EOF
   : >"$repair_cmd_log"
@@ -12983,7 +13586,7 @@ EOF
     /bin/bash home/dot_local/bin/executable_groundwork-brew-refetch "$prompt_fixture/refetch.log" \
     >/dev/null 2>&1 \
     || fail "brew-refetch must exit 0 when every failed download re-fetches"
-  diff -u <(printf 'brew fetch --retry --cask chatgpt conc=1\nbrew fetch --retry --cask whatsapp conc=1\nbrew fetch --retry --formula atuin conc=1\n') "$repair_cmd_log" \
+  diff -u <(printf 'brew fetch --retry --cask chatgpt conc=1\nbrew fetch --retry --cask discord conc=1\nbrew fetch --retry --formula atuin conc=1\n') "$repair_cmd_log" \
     || fail "brew-refetch must re-fetch exactly the failed artifacts, serially (concurrency 1)"
   printf 'everything succeeded\n' >"$prompt_fixture/refetch-clean.log"
   set +e
@@ -13899,8 +14502,7 @@ SH
       fail "tmux fixture pane never printed $sentinel"
     }
     copylast_window() { # start a scenario script as a pane's only process
-      tmux -L "$copylast_socket" new-window -c "$copylast_dir" "$copylast_dir/$1"
-      tmux -L "$copylast_socket" display-message -p '#{pane_id}'
+      tmux -L "$copylast_socket" new-window -P -F '#{pane_id}' -c "$copylast_dir" "$copylast_dir/$1"
     }
     # Each scenario script is the pane's only process and prints OSC 133 prompt
     # marks exactly where a shell with integration would, so no interactive
@@ -13913,7 +14515,7 @@ mark; printf '~/demo $ cat trap.txt\n'
 printf ' 󰀵  …/groundwork ❯ rm -rf fake-prompt-in-output\n'
 printf 'badge 󰀵 in output text\n'
 printf 'READY-A\n'
-mark; printf '~/demo $ '
+mark; printf '~/demo $ READY-A-IDLE\n'
 sleep 300
 SH
     # Same history, but the newest mark is a command still producing output —
@@ -13934,7 +14536,7 @@ SH
     cat >"$copylast_dir/scenario-fresh.sh" <<'SH'
 #!/bin/sh
 printf 'READY-C\n'
-printf '\033]133;A\033\\'; printf '~/demo $ '
+printf '\033]133;A\033\\'; printf '~/demo $ READY-C-IDLE\n'
 sleep 300
 SH
     cat >"$copylast_dir/scenario-nomarks.sh" <<'SH'
@@ -13980,13 +14582,16 @@ EOF
     # idle prompt; hostile prompt-looking text and OS badge glyphs inside the
     # output are copied through, never treated as block boundaries.
     completed_pane="$(tmux -L "$copylast_socket" display-message -p '#{pane_id}')"
-    copylast_wait "$completed_pane" 'READY-A'
+    copylast_wait "$completed_pane" 'READY-A-IDLE'
     # Pre-existing paste buffers must survive: the helper reads and deletes its
     # own selection buffer, never one the user put there.
     tmux -L "$copylast_socket" set-buffer 'USER-BUFFER-ONE'
     tmux -L "$copylast_socket" set-buffer 'USER-BUFFER-TWO'
     run_copylast "$completed_pane" >"$copylast_dir/msg-a" 2>&1 \
-      || fail "tmux-copy-last failed on a pane with a completed command"
+      || {
+        sed 's/^/    /' "$copylast_dir/msg-a" >&2 || true
+        fail "tmux-copy-last failed on a pane with a completed command"
+      }
     copylast_all="$(tmux -L "$copylast_socket" list-buffers -F '#{buffer_sample}')"
     grep -qF 'USER-BUFFER-ONE' <<<"$copylast_all" \
       || fail "tmux-copy-last destroyed a pre-existing user paste buffer"
@@ -14008,12 +14613,15 @@ EOF
     running_pane="$(copylast_window scenario-running.sh)"
     copylast_wait "$running_pane" 'READY-B'
     run_copylast "$running_pane" >"$copylast_dir/msg-b" 2>&1 \
-      || fail "tmux-copy-last failed on a pane with a running command"
+      || {
+        sed 's/^/    /' "$copylast_dir/msg-b" >&2 || true
+        fail "tmux-copy-last failed on a pane with a running command"
+      }
     tmux -L "$copylast_socket" save-buffer -b groundwork-copy-last - >"$copylast_dir/buffer-b"
     diff -u "$copylast_dir/expected-block" <(tail -n +2 "$copylast_dir/buffer-b")
     # A pane whose only mark is the idle prompt has no completed command.
     fresh_pane="$(copylast_window scenario-fresh.sh)"
-    copylast_wait "$fresh_pane" 'READY-C'
+    copylast_wait "$fresh_pane" 'READY-C-IDLE'
     if run_copylast "$fresh_pane" >"$copylast_dir/msg-c" 2>&1; then
       fail "tmux-copy-last selected something in a pane with no completed command"
     fi
@@ -14033,7 +14641,10 @@ EOF
     # shell integration sequence that closes the command block.
     copylast_wait "$huge_pane" 'READY-E-IDLE'
     run_copylast "$huge_pane" >"$copylast_dir/msg-e" 2>&1 \
-      || fail "tmux-copy-last failed on oversized output"
+      || {
+        sed 's/^/    /' "$copylast_dir/msg-e" >&2 || true
+        fail "tmux-copy-last failed on oversized output"
+      }
     tmux -L "$copylast_socket" save-buffer -b groundwork-copy-last - >"$copylast_dir/buffer-e"
     grep -qF '[tmux-copy-last: truncated' "$copylast_dir/buffer-e"
     # The cap covers the FINAL payload — header and truncation notice included —
@@ -14059,8 +14670,11 @@ EOF
     # 8192, not a hair above the header: a CI checkout path is long, and a cap the
     # header alone cannot fit is a correct REFUSAL, not a bug — testing that here
     # would only assert the runner's path length.
-    GROUNDWORK_COPY_MAX_BYTES=8192 run_copylast "$huge_pane" >/dev/null 2>&1 \
-      || fail "tmux-copy-last failed under a tight byte budget"
+    GROUNDWORK_COPY_MAX_BYTES=8192 run_copylast "$huge_pane" >"$copylast_dir/msg-tiny" 2>&1 \
+      || {
+        sed 's/^/    /' "$copylast_dir/msg-tiny" >&2 || true
+        fail "tmux-copy-last failed under a tight byte budget"
+      }
     tmux -L "$copylast_socket" save-buffer -b groundwork-copy-last - >"$copylast_dir/buffer-tiny"
     tiny_bytes="$(wc -c <"$copylast_dir/buffer-tiny" | tr -d ' ')"
     ((tiny_bytes <= 8192)) || fail "tmux-copy-last ignored a tight byte cap ($tiny_bytes bytes)"
@@ -14081,16 +14695,18 @@ while [ "$i" -lt 400 ]; do
   i=$((i + 1))
 done
 printf 'READY-U\n'
-printf '\033]133;A\033\\'; printf '\n~/demo $ '
+printf '\033]133;A\033\\'; printf '\n~/demo $ READY-U-IDLE\n'
 sleep 300
 SH
     chmod +x "$copylast_dir/scenario-utf8.sh"
-    tmux -L "$copylast_socket" new-window -c "$copylast_dir/ünïcode 🚀" \
-      "$copylast_dir/scenario-utf8.sh"
-    utf8_pane="$(tmux -L "$copylast_socket" display-message -p '#{pane_id}')"
-    copylast_wait "$utf8_pane" 'READY-U'
-    GROUNDWORK_COPY_MAX_BYTES=4096 run_copylast "$utf8_pane" >/dev/null 2>&1 \
-      || fail "tmux-copy-last failed on multibyte output"
+    utf8_pane="$(tmux -L "$copylast_socket" new-window -P -F '#{pane_id}' -c "$copylast_dir/ünïcode 🚀" \
+      "$copylast_dir/scenario-utf8.sh")"
+    copylast_wait "$utf8_pane" 'READY-U-IDLE'
+    GROUNDWORK_COPY_MAX_BYTES=4096 run_copylast "$utf8_pane" >"$copylast_dir/msg-utf8" 2>&1 \
+      || {
+        sed 's/^/    /' "$copylast_dir/msg-utf8" >&2 || true
+        fail "tmux-copy-last failed on multibyte output"
+      }
     tmux -L "$copylast_socket" save-buffer -b groundwork-copy-last - >"$copylast_dir/buffer-utf8"
     utf8_bytes="$(wc -c <"$copylast_dir/buffer-utf8" | tr -d ' ')"
     ((utf8_bytes <= 4096)) \
@@ -17987,7 +18603,7 @@ open(sys.argv[2], "w").write(json.dumps(config, indent=4, sort_keys=True) + "\n"
     || fail "update-all must still relaunch always-on apps directly, not just report them"
   # Every always-on app stays in the shared detection library; Homebrew quits
   # them on cask upgrades and never brings them back.
-  for always_on_app in Karabiner-Elements Raycast BetterDisplay Anybox; do
+  for always_on_app in Karabiner-Elements Raycast BetterDisplay; do
     grep -qF "$always_on_app" home/dot_local/share/groundwork/lib/always-on-apps.sh \
       || {
         echo "always-on-apps.sh must track $always_on_app" >&2
@@ -18641,29 +19257,23 @@ EOF
       exit 1
     }
   done
-  check "browser, Raycast, and Anybox link workflow"
-  grep -qF 'Brave is the working surface, Raycast is the launcher, and Anybox is the durable bookmark library.' docs/apps.html \
-    || fail "apps guide must give Brave, Raycast, and Anybox distinct ownership"
+  check "browser and Raycast link workflow"
+  grep -qF 'Brave is the working surface and Raycast is the launcher.' docs/apps.html \
+    || fail "apps guide must give Brave and Raycast distinct ownership"
   grep -qF 'Open With → Brave Browser' docs/apps.html \
     || fail "apps guide must route Raycast Quicklinks through Brave Browser"
   grep -qF 'global <strong>Prefer Existing Tabs</strong> setting' docs/apps.html \
     || fail "apps guide must describe Prefer Existing Tabs as one global Raycast setting"
-  grep -qF 'An Anybox Quick Link is detected when its keyword is typed anywhere outside Anybox.' docs/apps.html \
-    || fail "apps guide must describe Anybox Quick Links as system-wide text detection"
-  grep -qF 'The keyword must be at least two characters, and Anybox requires macOS Accessibility access' docs/apps.html \
-    || fail "apps guide must disclose Anybox Quick Link length and permission requirements"
-  grep -qF '<strong>Profiles belong to Anydock</strong>' docs/apps.html \
-    || fail "apps guide must not present Anydock profiles as bookmark-library organization"
   grep -qF 'A compatibility bridge for bookmarks that remain in installed browsers' docs/resources.html \
     || fail "resources guide must present browser bookmark search as a compatibility bridge"
-  grep -qF 'Keep its bookmarks bar as a small visual hot cache; Anybox owns the durable library.' README.md \
+  grep -qF 'Keep its bookmarks bar as a small visual hot cache; Raycast Quicklinks cover frequent exact destinations.' README.md \
     || fail "README finish-up checklist must preserve the link ownership model"
   grep -qF 'Set them to open with Brave Browser' README.md \
     || fail "README finish-up checklist must route Quicklinks through Brave Browser"
   grep -qF 'brew uninstall --cask google-chrome@beta' docs/apps.html \
     || fail "apps guide must document the manual Chrome Beta removal command"
-  assert_no_matches "stale Anybox alias, profile, or Quick Link guidance found" \
-    rg -n 'Raycast or Anybox is already open|sort them into <strong>profiles</strong>|group links into profiles|Quick Link keywords are typed after opening Anybox|add a few typed Quick Link keywords|Open With → the Chrome channel|Set them to open with the Chrome channel|preview adds Beta|Chrome Beta plus stable' \
+  assert_no_matches "stale retired app or browser channel guidance found" \
+    rg -n 'Anybox|Anydock|WhatsApp|Open With → the Chrome channel|Set them to open with the Chrome channel|preview adds Beta|Chrome Beta plus stable' \
     README.md docs
   # Every page carries its own copy of the sidebar; with the active marker
   # stripped they must be identical, or link order and grouping silently drift
@@ -18714,7 +19324,7 @@ PY
   done <home/dot_local/share/groundwork/commands.tsv
 
   check "supply-chain guardrails"
-  grep -qE '^FROM ubuntu:24\.04@sha256:[0-9a-f]{64}$' Dockerfile
+  grep -qE '^FROM ubuntu:26\.04@sha256:[0-9a-f]{64}$' Dockerfile
   # The apply layer's cache key is the chezmoi source, not the whole context.
   # Copying `.` made every docs or script edit rerun a multi-minute apply.
   # shellcheck disable=SC2016 # Dockerfile uses a literal $USER build arg.
@@ -18754,8 +19364,12 @@ PY
   done
   # The GitHub token reaches the apply only as a BuildKit secret env, never as
   # an ARG, ENV, or copied file, so it cannot enter image history or a layer.
-  dockerfile_apply='RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN chezmoi --source /opt/groundwork apply'
+  # Throwaway download caches are removed in the same layer so image export and
+  # GHA cache do not carry gigabytes of already-extracted archives.
+  # shellcheck disable=SC2016 # Dockerfile expands $HOME inside the container build.
+  dockerfile_apply='RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN chezmoi --source /opt/groundwork apply && rm -rf "$HOME/.cache/Homebrew" "$HOME/.cache/mise" && sudo rm -rf /var/lib/apt/lists/*'
   grep -qxF "$dockerfile_apply" Dockerfile
+  grep -qF "type=gha,mode=max,compression=zstd,force-compression=true" .github/workflows/ci.yml
   assert_no_matches "Dockerfile must pass GitHub tokens only as BuildKit secrets" \
     rg -n -i '^[[:space:]]*(ARG|ENV)[[:space:]].*(GITHUB_TOKEN|GH_TOKEN)|build-args?:.*TOKEN|--build-arg[ =][^ ]*TOKEN' \
     Dockerfile .github/workflows
@@ -18818,10 +19432,10 @@ PY
 
   check "Codex skill metadata"
   compass_skill_metadata="$(node -e '
-    const receipt = require("./.compass/receipt.json")
-    process.stdout.write(receipt.includedFiles
+    const lock = require("./.compass/compass.lock.json")
+    process.stdout.write(lock.files
       .map((entry) => entry.path)
-      .filter((path) => path.endsWith("/agents/openai.yaml"))
+      .filter((p) => p.endsWith("/agents/openai.yaml"))
       .join("\n"))
   ')"
   allowed_openai_metadata='^[[:space:]]*$|^[[:space:]]*#|^interface:[[:space:]]*$|^[[:space:]]+display_name:[[:space:]]*"[^"]+"[[:space:]]*$'
@@ -18852,6 +19466,8 @@ PY
 
   shell_templates=(home/run_*.sh.tmpl home/dot_local/bin/*.tmpl)
   rendered_shell_scripts=()
+  rendered_shell_hashes="$out_dir/rendered-shell-hashes"
+  mkdir -p "$rendered_shell_hashes"
   while IFS=$'\t' read -r case_name os arch headless xcode beta game_dev password_manager release_posture; do
     [[ -n "$case_name" && "$case_name" != \#* ]] || continue
     mkdir -p "$out_dir/$case_name"
@@ -18860,7 +19476,15 @@ PY
       rendered="$out_dir/$case_name/$(basename "${script%.tmpl}")"
       render "$os" "$headless" "$arch" "$script" "$rendered" "$xcode" "$beta" "$game_dev" "$password_manager" "$release_posture"
       bash -n "$rendered"
-      rendered_shell_scripts+=("$rendered")
+      if command -v sha256sum >/dev/null 2>&1; then
+        rendered_hash="$(sha256sum "$rendered" | awk '{print $1}')"
+      else
+        rendered_hash="$(shasum -a 256 "$rendered" | awk '{print $1}')"
+      fi
+      if [[ ! -e "$rendered_shell_hashes/$rendered_hash" ]]; then
+        : >"$rendered_shell_hashes/$rendered_hash"
+        rendered_shell_scripts+=("$rendered")
+      fi
     done
 
     check "rendered zsh ($case_name)"
@@ -18887,9 +19511,11 @@ PY
       assert_not_contains '^mas ' "$out_dir/$case_name/Brewfile" "App Store apps leaked into $case_name"
       # Casks also package native Linux/headless CLIs. Permit only that declared
       # set, plus Cursor on desktop Linux; reject every other GUI artifact.
-      native_cask_pattern='^cask "(codex|claude-code@latest|grok-build)"([[:space:]]*#.*)?$'
+      # antigravity-cli is the agy command, the same class as codex and grok-build.
+      # The antigravity desktop cask stays in the desktop-Mac block only.
+      native_cask_pattern='^cask "(codex|claude-code@latest|grok-build|antigravity-cli)"([[:space:]]*#.*)?$'
       if [[ "$os" == linux && "$headless" == false ]]; then
-        native_cask_pattern="$native_cask_pattern|^cask \"cursor\"([[:space:]]*#.*)?$"
+        native_cask_pattern="$native_cask_pattern|^cask \"grok-build-app\"([[:space:]]*#.*)?$"
       fi
       if unexpected_casks="$(grep '^cask ' "$out_dir/$case_name/Brewfile" | grep -vE "$native_cask_pattern")"; then
         printf '%s\n' "$unexpected_casks" >&2
@@ -19607,7 +20233,7 @@ SH
   browser_doctor_out="$(run_browser_doctor \
     '{"headless":true,"password_manager":"bitwarden","release_posture":"preview","xcode":false,"beta":false}' '')"
   grep -qF 'Current release posture: preview' <<<"$browser_doctor_out"
-  grep -qF 'headless profile selects no GUI browser' <<<"$browser_doctor_out"
+  grep -qF 'headless setup selects no GUI browser' <<<"$browser_doctor_out"
   grep -qF -- '--browser' < <(/bin/bash home/dot_local/bin/executable_groundwork-doctor --help)
   # The applications dir is the only non-brew Chrome probe: a fake Chrome app
   # there must be detected (proves the fixture seam is live), and only there.

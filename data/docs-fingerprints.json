@@ -6,24 +6,24 @@
       "lastmod": "2026-08-13"
     },
     "agents.html": {
-      "sha256": "a87fecc62dac269dec6a824aaa01c749f106c46c53b4e14139bf33fbc20e6ac6",
-      "lastmod": "2026-08-13"
+      "sha256": "2dc85fb7b77887c0dc2c7392a82c225208f063c1e31ddbae61995a66d17db878",
+      "lastmod": "2026-11-27"
     },
     "ai-budget.html": {
       "sha256": "971e859557e9f7e2cf0111c985b9d02f14f67bbe0611b7641707e0ac5a64825e",
       "lastmod": "2026-10-26"
     },
     "app-dev.html": {
-      "sha256": "e463a06633431544df2223f770fc30acbbb6200597c4e20bd512ad6a342e46a6",
-      "lastmod": "2026-08-13"
+      "sha256": "2b3e4fef446b1e39c8232ac2f296d58a7dc9581bfa13507b6e4cddf96c04419e",
+      "lastmod": "2026-12-25"
     },
     "apps.html": {
-      "sha256": "aede79f54678d07f52913ea0e2b30f6ff51a01f42b754f1246dda0bd5745e27b",
-      "lastmod": "2026-11-01"
+      "sha256": "e539fb4825d92f6d0d9965c2289aec1ddf7957768cb6816bab63d65c2889c5bc",
+      "lastmod": "2026-12-25"
     },
     "cheatsheet.html": {
-      "sha256": "d67a986831e92cbc3abf26ffa52f0d8d8ce691b1491cd6f6023afc4ee557dc10",
-      "lastmod": "2026-11-01"
+      "sha256": "b4aac4bd3b36b4cf8310fe01fd5805fb3a3ccab4a7c6d85f523a0185a045403e",
+      "lastmod": "2026-12-06"
     },
     "claude.html": {
       "sha256": "2f3d42abad5bfe3c7f837bf65158db58e94afba3dc2221d3af38e01ab88f3284",
@@ -38,8 +38,8 @@
       "lastmod": "2026-08-11"
     },
     "commands.html": {
-      "sha256": "c5ac8b5a251e58c6718d22af9f9688fb0d6c4010e02d080d9f1de4630f9d7b38",
-      "lastmod": "2026-11-08"
+      "sha256": "840181bd72c45afaa9c27f0bb36f05dc2dabdee434e3b434b50d407da9bb6cdc",
+      "lastmod": "2026-12-25"
     },
     "customizing.html": {
       "sha256": "ed691941b692309e1627715fd9e6a85245f6b21a835af5ea7b15454f4beb6ff1",
@@ -50,16 +50,16 @@
       "lastmod": "2026-08-11"
     },
     "dependencies.html": {
-      "sha256": "3724e6f3b7a7ce9fcfaa3727ddd87e65a56e9817efaf83d6af8fa16f6f9ec1fa",
-      "lastmod": "2026-10-31"
+      "sha256": "16e950978676bce55f916b57f33b48ffe09ea979f508f9349f96148b01fc1b05",
+      "lastmod": "2026-12-25"
     },
     "development.html": {
       "sha256": "bdf9f7f1313f4e7fe4d8b17e63f8e2f17c5302e87c08d59808368637b55f16bd",
       "lastmod": "2026-08-11"
     },
     "editors-ai.html": {
-      "sha256": "054674a597cbe74584cf0e042d64c1718a51c4225d64c003cb9c9e6bed52985c",
-      "lastmod": "2026-10-31"
+      "sha256": "36a5b4ffe52fc62a25af622cd9146846301c08e90c2b9b231bb4adca899df2b0",
+      "lastmod": "2026-11-27"
     },
     "game-dev-learn.html": {
       "sha256": "d03ac9f4875712a2c2f890660fa6c55b78595da5b38cb90f99c7ec0703907741",
@@ -70,8 +70,8 @@
       "lastmod": "2026-08-11"
     },
     "game-dev.html": {
-      "sha256": "ac58d7e084174925f83a8c4ad4ee0abb599fe620b092f3944b556c8f972f1aad",
-      "lastmod": "2026-08-13"
+      "sha256": "ffe0344cbb4f9592e9457cd6cdcfbca119e1699cfe602b1b5de5e89a72e697a1",
+      "lastmod": "2026-12-25"
     },
     "gen-media.html": {
       "sha256": "dba402537c1539d7ece2aeff28ac867fc908bae4132b572d3962e08bdee1d270",
@@ -82,8 +82,8 @@
       "lastmod": "2026-10-16"
     },
     "git.html": {
-      "sha256": "8ae6ab8f4ee6e3e59ff9165fe6dad6b18c2ce16ce916a715fc8d0723426a8291",
-      "lastmod": "2026-11-07"
+      "sha256": "e7bc1e3c67a4f36f4f4f17fa6aeb7e795e7a60b3578ace9be4237520b8c4d23b",
+      "lastmod": "2026-12-26"
     },
     "glm.html": {
       "sha256": "c2817b8d7c3f7f7531c6072853d1f67f1c564428e5710ace6be534f6b8dd01fe",
@@ -106,16 +106,16 @@
       "lastmod": "2026-10-16"
     },
     "herdr.html": {
-      "sha256": "9796cdb07b7071928d37f56091b8aed86a2c97ce5cf8f2b660b555549d1fe617",
-      "lastmod": "2026-10-24"
+      "sha256": "318614c1e880a5022f1c01bb9344e6b0369c0fd00d9ccb8ccc37ad3517f70c3e",
+      "lastmod": "2026-12-25"
     },
     "index.html": {
-      "sha256": "ccecc7305273341fea29281340de54908b5a738f9d4a7d7ece3edba08a6aeb65",
-      "lastmod": "2026-10-16"
+      "sha256": "e991a6552cfce5bea1df4675fed29bd27068bf27d15638ea81ca69640d8ee7c7",
+      "lastmod": "2026-12-06"
     },
     "installed.html": {
-      "sha256": "f1feeb3e6cd1c19b52edeec1e589732d0e5efd1f1965eff0305ab9020292895b",
-      "lastmod": "2026-11-01"
+      "sha256": "9ac3f3e5ba599b1894cb5f6b47295f16049c7fd3f298b3085343a3888e906a63",
+      "lastmod": "2026-12-25"
     },
     "keyboard.html": {
       "sha256": "de050cec0c5b72215e75f9dea81f4301cef219c5788df609af0aed75e1b60d42",
@@ -130,8 +130,8 @@
       "lastmod": "2026-10-18"
     },
     "macos.html": {
-      "sha256": "a089bb9cdacda30d54989988d0fd08d2179868efbd71e2653aff8639924d2a86",
-      "lastmod": "2026-11-08"
+      "sha256": "e01b94d106187cac7176c9de7dacdbab1987a081bd4d3a9981de58cc303ac22f",
+      "lastmod": "2026-12-06"
     },
     "neovim.html": {
       "sha256": "d9f8147723522dae0593d3f6b5abc8195d48339449031f35001f1f2bd880257f",
@@ -146,28 +146,28 @@
       "lastmod": "2026-08-13"
     },
     "platforms.html": {
-      "sha256": "250fa0ec0106a35c8fcc8ff4117d93485151fe12f8ee7d815d834632903be798",
-      "lastmod": "2026-11-07"
+      "sha256": "22bde94a053eb5e5e54a382229de0e2df4bb6a1f3429b4e6a86df318f217e499",
+      "lastmod": "2026-12-26"
     },
     "practice.html": {
-      "sha256": "3ea20f48ae146d6c46e74c907a7646073c914466d2f40505114c827217e96fcb",
-      "lastmod": "2026-10-16"
+      "sha256": "330e9047297bf56d01a03613ad14dc38102e7b8b8700c88aa9528eb1c05eaff4",
+      "lastmod": "2026-12-06"
     },
     "repo-navigation.html": {
       "sha256": "3c80c4c2b96f86cbe06e2c6a916b5e17d29de172633fa338170b85fe063b8b93",
       "lastmod": "2026-10-31"
     },
     "resources.html": {
-      "sha256": "0fa5ab2cbb8981a0fe89635941aa33c4b984e61a37f13de5ebdb12996879f89c",
-      "lastmod": "2026-10-30"
+      "sha256": "47f9b39f49fdd55a6dbc9e9ddcf0cf6ebbdecb0ce6bc44d61f3a042e4b277df1",
+      "lastmod": "2026-12-06"
     },
     "setup.html": {
-      "sha256": "ac27f2bc498fc18e3327c6c4504fe43bfdb4ab5a245144824b994eca253fb90c",
-      "lastmod": "2026-11-08"
+      "sha256": "031ba35bba00ef9bd2772ecf205ada13efe60c2b1a7007f82aa6e0a8637f8a62",
+      "lastmod": "2026-12-25"
     },
     "shell.html": {
-      "sha256": "d669a6b8f4d3a912aa844c0b28710698a19ae3fd10ac1821ca0610e74defe83e",
-      "lastmod": "2026-11-08"
+      "sha256": "4eba0bef70f43e29c15a1732c03b1a47527cecbfb67769cd543c27b877286d2e",
+      "lastmod": "2026-10-29"
     },
     "skills-playbooks.html": {
       "sha256": "9dc71c16667678280833d666514121b37f518c76ae5355f42f73e95e14f9f4af",
@@ -182,16 +182,16 @@
       "lastmod": "2026-10-18"
     },
     "tmux.html": {
-      "sha256": "d3708db1a58856436577d202a8b9e07e111cae850871d04f15be0510f2920ca2",
-      "lastmod": "2026-10-31"
+      "sha256": "73f25b55372421bf472171408ef5411732841db351d85845905551778d2147f5",
+      "lastmod": "2026-12-25"
     },
     "troubleshooting.html": {
-      "sha256": "66c24cdff2cb998f18d5c261ad8581042522bafed490ce1e9ce082b705e034ab",
-      "lastmod": "2026-11-07"
+      "sha256": "7a8464dcf4e85b7f49824bfc186562df87eb5010e0ee90bd2baaf664f0ffdfb1",
+      "lastmod": "2026-12-25"
     },
     "web-dev.html": {
-      "sha256": "3d8a3134a4ca5d18cae986e6dcfe41448bcb8110928f85475ea428e94a05877b",
-      "lastmod": "2026-08-11"
+      "sha256": "e384668191118b00dd30b2f0210d98d8b8b45d865b2b88f06dd856e9b71a3d3c",
+      "lastmod": "2026-12-25"
     },
     "why.html": {
       "sha256": "e0c39ba34772578e1f49e6eb47558e678d7195e63a1a201e1cf0ba52ac10a706",

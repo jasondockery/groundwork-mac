@@ -145,7 +145,7 @@ if [[ "$with_cask_audit" -eq 1 ]]; then
   if [[ "$validation_status" -ne 0 ]]; then
     cask_result=skipped
     printf 'Homebrew cask integrity\t0\tskipped\tvalidator did not pass\n' >>"$phase_file"
-  elif scripts/audit-brew-casks; then
+  elif { HOMEBREW_CURL_RETRIES="${HOMEBREW_CURL_RETRIES:-3}" brew update --quiet || true; } && scripts/audit-brew-casks; then
     cask_result=passed
     printf 'Homebrew cask integrity\t%s\tpassed\t\n' \
       "$(($(date +%s) - cask_started_epoch))" >>"$phase_file"

@@ -133,7 +133,7 @@
     <div class="content">
       <p class="eyebrow">macOS</p>
       <h1>Window, tab, display, and app shortcuts for daily Mac work.</h1>
-      <p class="lead">tmux manages panes inside the terminal. macOS manages everything around it: app windows, browser tabs, full-screen spaces, displays, and the links you open all day. The best setup here is native macOS plus Raycast, Anybox, and BetterDisplay.</p>
+      <p class="lead">tmux manages panes inside the terminal. macOS manages everything around it: app windows, browser tabs, full-screen spaces, displays, and the links you open all day. The best setup here is native macOS plus Raycast and BetterDisplay.</p>
 
       <div class="trigger"><b>When you'll want this</b> Window switching, full screen, tabs, Spaces, and displays are stealing attention from the work.</div>
 
@@ -155,7 +155,6 @@
       <table class="keytable">
         <tr><td><strong>macOS</strong></td><td>Owns apps, windows, tabs, spaces, full screen, Mission Control, and system shortcuts.</td></tr>
         <tr><td><strong>Raycast</strong></td><td>Owns <span class="keys"><kbd>⌘</kbd><kbd>Space</kbd></span> for launcher search. Other commands run inside the launcher without global hotkeys.</td></tr>
-        <tr><td><strong>Anybox</strong></td><td>Owns saved links, reading material, project bookmarks, and quick link recall. Open it from Raycast or its own hotkey.</td></tr>
         <tr><td><strong>BetterDisplay</strong></td><td>Owns display resolutions, refresh rates, brightness/DDC, display presets, and external-monitor fixes.</td></tr>
         <tr><td><strong>tmux</strong></td><td>Owns terminal panes and project sessions after Ghostty is open.</td></tr>
       </table>
@@ -165,7 +164,7 @@
       </div>
       <div class="callout note">
         <span class="label">Configuration boundary</span>
-        <p>The full rule lives in <a href="apps.html#configuration-boundary">What Groundwork can configure</a>: stable files/defaults belong in the repo; Raycast, Anybox, BetterDisplay, password managers, and per-device app state stay with their own sync/export or local settings.</p>
+        <p>The full rule lives in <a href="apps.html#configuration-boundary">What Groundwork can configure</a>: stable files/defaults belong in the repo; Raycast, BetterDisplay, password managers, and per-device app state stay with their own sync/export or local settings.</p>
       </div>
 
       <h2><span class="hash" aria-hidden="true">#</span>Developer settings and profiles</h2>
@@ -237,7 +236,7 @@
 
       <h2><span class="hash" aria-hidden="true">#</span>Raycast: launcher and search</h2>
       <p>Keep <kbd>⌘</kbd><kbd>Space</kbd> as Raycast&apos;s only global hotkey. Open the launcher and type an app name, command, or alias. This keeps the terminal shortcuts you learn on Omarchy available on the Mac.</p>
-      <p>On an existing Mac, open Raycast Settings → Shortcuts and clear global hotkeys for window management, clipboard history, extensions, Quicklinks, and app launchers. Older Raycast versions expose command hotkeys under Extensions. Check imported or synced settings too; chezmoi cannot safely edit Raycast&apos;s private database. Disable commands you do not use. Typed aliases such as <code>ab</code> for Anybox Search Links stay inside the launcher and do not intercept pane keys.</p>
+      <p>On an existing Mac, open Raycast Settings → Shortcuts and clear global hotkeys for window management, clipboard history, extensions, Quicklinks, and app launchers. Older Raycast versions expose command hotkeys under Extensions. Check imported or synced settings too; chezmoi cannot safely edit Raycast&apos;s private database. Disable commands you do not use. Typed aliases such as <code>gh</code> for GitHub stay inside the launcher and do not intercept pane keys.</p>
       <p>Reserve <kbd>Ctrl</kbd><kbd>Alt</kbd> plus arrows for terminal pane focus and add <kbd>Shift</kbd> for pane resizing. <kbd>Alt</kbd> is the Mac&apos;s <kbd>Option</kbd> key. Use native window menus or a typed Raycast window command when needed. Do not assign a separate global window shortcut family while learning Omarchy.</p>
       <p>Raycast AI and extra extensions are optional. The <code>raycast-extensions</code> checklist opens Store entries; it does not configure global hotkeys. See <a href="https://manual.raycast.com/settings" target="_blank" rel="noopener">Raycast Settings</a> for its current shortcut controls.</p>
 
@@ -254,17 +253,6 @@
         <span class="label">Licensing</span>
         <p>BetterDisplay has a free tier and a paid Pro license. Business use beyond the trial/free terms needs a license, so teams should budget it rather than quietly relying on a personal license.</p>
       </div>
-
-      <h2><span class="hash" aria-hidden="true">#</span>Links and web recall: Anybox</h2>
-      <p>Use Anybox instead of turning every browser profile into a private bookmark island. It is the shared link library: project dashboards, docs, research, client portals, reading lists, and reusable references. Raycast launches actions; Anybox remembers links.</p>
-      <table class="keytable">
-        <tr><td><strong>Quick Save</strong></td><td>Capture the current page without leaving the browser.</td></tr>
-        <tr><td><strong>Quick Find</strong></td><td>Search saved links from the keyboard. Prefer typed aliases such as <code>ab</code> in Raycast before adding another global hotkey.</td></tr>
-        <tr><td><strong>Tags / folders</strong></td><td>Organize links by project, team, client, topic, or practice track.</td></tr>
-        <tr><td><strong>Raycast extension</strong></td><td>Install the Anybox extension from the Raycast Store, or run <code>open 'raycast://extensions/anybox/anybox?source=webstore'</code>. If Raycast only shows Anybox under Applications, you have the app entry, not the extension. Copy the API key from Anybox Preferences → General, then select the Search Links command row in Raycast Settings and paste it into that command's API Key preference. Turn on Search Tags, Search Folders, Show Tags, and Show Folders; leave icon view off for faster scanning.</td></tr>
-        <tr><td><strong>Browser recall</strong></td><td>Use Raycast Browser Bookmarks across installed browsers and Browser Tabs for live tabs in Safari and Chrome. Save durable project links into Anybox.</td></tr>
-        <tr><td><strong>iCloud sync</strong></td><td>Keep links, profiles, and Quick Links available on Mac, iPhone, and iPad. This is the supported sync path; do not put the app database or API keys in dotfiles.</td></tr>
-      </table>
 
       <h2><span class="hash" aria-hidden="true">#</span>Daily practice</h2>
       <div class="drill">
@@ -291,8 +279,8 @@
       <div class="drill">
         <div class="num">4</div>
         <div class="body">
-          <h3>Save and recall a work link</h3>
-          <p>Save a project page into Anybox, tag it, then open it from Raycast or Anybox Quick Find. Do this with real links you use daily.</p>
+          <h3>Recall a frequent link</h3>
+          <p>Add a Raycast Quicklink for a project dashboard you open daily, set it to open with Brave Browser, and launch it from <kbd>⌘</kbd><kbd>Space</kbd>.</p>
         </div>
       </div>
 
@@ -301,7 +289,6 @@
         <li><a href="https://support.apple.com/en-us/102650" target="_blank" rel="noopener">Apple Mac keyboard shortcuts</a></li>
         <li><a href="https://manual.raycast.com/window-management" target="_blank" rel="noopener">Raycast Window Management</a></li>
         <li><a href="https://betterdisplay.pro/" target="_blank" rel="noopener">BetterDisplay</a></li>
-        <li><a href="https://anybox.app/" target="_blank" rel="noopener">Anybox</a></li>
         <li><a href="https://rectangleapp.com/" target="_blank" rel="noopener">Rectangle</a> — good dedicated fallback if Raycast window commands are not enough</li>
       </ul>
 
@@ -309,7 +296,7 @@
         <a href="apps.html"><span class="dir">Previous</span>Apps &amp; browsers</a>
         <a href="keyboard.html"><span class="dir">Next →</span>Keyboard</a>
       </div>
-      <footer class="site">Use macOS for the desktop, Raycast for launcher search, Anybox for links, BetterDisplay for screens. · <a class="gw-version" href="https://github.com/jasondockery/groundwork/releases" target="_blank" rel="noopener">dev</a></footer>
+      <footer class="site">Use macOS for the desktop, Raycast for launcher search, BetterDisplay for screens. · <a class="gw-version" href="https://github.com/jasondockery/groundwork/releases" target="_blank" rel="noopener">dev</a></footer>
     </div>
   </main>
 </div>
