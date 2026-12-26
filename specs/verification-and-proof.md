@@ -89,6 +89,15 @@ a reason to weaken correctness.
 
 ## Suite budgets and deadlines
 
+Blocking PR CI (`CI` / `ci-gate`) targets **5 minutes (300s)** wall-clock on a
+normal runner. Slower or deeper cross-platform verification belongs in
+post-merge or scheduled tiers (`Full validation`). Never raise a workflow's
+`timeout-minutes` to absorb test growth — `timeout-minutes` is a hang guard,
+not a performance budget. On pull requests, `docker-build` builds and smokes
+the image whenever any image input changes (failing closed on inconclusive
+diffs) and runs a fast Dockerfile static check otherwise; `main` pushes and
+manual dispatches always build the image.
+
 Advisory suite targets: `static` 55s, `update` 90s, `docker` 75s,
 `platform-macos` 15s, `full` 270s. Treat the first five representative
 final-tree runs as advisory baseline evidence; a later regression creates a

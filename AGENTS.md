@@ -247,6 +247,13 @@ record the accepted implication as a neutral decision. Keep detailed comparative
 research on named products in an approved private location, not in tracked files.
 
 ## Done means verified
+- Blocking PR CI budget: ~5 minutes wall-clock (`ci-gate` 300s target) on a
+  normal runner. Slower or deeper verification belongs in post-merge or
+  scheduled tiers (`Full validation`), never by raising `timeout-minutes` to
+  absorb growth (`timeout-minutes` guards against hangs only). `docker-build`
+  uses affected-input selection on pull requests (always building on `main`,
+  `workflow_dispatch`, and any PR touching image inputs, and running a fast
+  Dockerfile static check otherwise).
 - Run the relevant build, test, lint, or validation commands and report results.
 - Choose exactly one final-proof path: an ordinary scoped change runs `static`
   plus its affected named suites once; a cross-cutting change runs the syntax
