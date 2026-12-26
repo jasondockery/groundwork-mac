@@ -8,6 +8,18 @@ cadence and adds the consolidated `groundwork-cleanup` surface. This spec
 records the ownership decisions so future cleanup work extends them instead of
 re-deriving (or contradicting) them.
 
+## Owner decision, 2026-11-08: regular disk cleanup
+
+Jason approved regular disk cleanup at the end of `update-all` on 2026-11-08
+(issue #155). It deliberately reverses three earlier decisions recorded here:
+aged Docker build cache is now removed automatically and `docker image prune
+--all` is offered from `update-all`, where daemon-wide Docker cleanup used to be
+absent; `xcrun simctl delete unavailable` is now automatic and older simulator
+runtimes are offered, where simulators used to be report-only; and `npm cache
+clean --force` now runs automatically over 3 GiB, where it used to be owner-run.
+The shared rules, never-touch list, thresholds, report, and dry run are in
+`core/docs/disk-cleanup.md`, which wins on those points.
+
 ## The rule
 
 `update-all` may automatically run **supported, bounded maintenance
@@ -17,9 +29,10 @@ user-requested packages and user data — with a measured receipt. How
 aggressive each one is is per-tool policy, stated below: npm `verify` is
 conservative GC; `brew cleanup --prune=all` is deliberately aggressive but
 bounded to reproducible state. Everything else is either an owner-run command
-with an explicit consent flag, or a read-only report. Groundwork never
-automatically removes user-requested formulae or casks, user data, VM files,
-browser/application state, or repository-local project output. Within that
+with an explicit consent flag, an ask-first step in `groundwork-disk-tidy`, or
+a read-only report. Groundwork never automatically removes user-requested
+formulae or casks, user data, VM files, browser/application state, or
+repository-local project output. Within that
 boundary, `brew autoremove` may remove orphaned dependencies no requested
 package needs, and owner-confirmed commands may prune shared reproducible
 stores — the guarantee is exactly as wide as the executable behavior, no
@@ -31,19 +44,26 @@ wider.
 | --- | --- | --- |
 | Homebrew orphaned dependencies | automatic in `update-all` | `brew autoremove` after a successful upgrade (removes formulae no requested package depends on) |
 | Homebrew old versions, locks, download cache | automatic in `update-all` | `groundwork-cleanup --yes` runs `brew cleanup --prune=all` after `autoremove`; consolidated receipt + per-stage pending record on failure |
-| npm cache | automatic in `update-all` | `npm cache verify` (npm's own conservative GC), run from `$HOME`; `npm cache clean --force` stays owner-run |
+| npm cache | automatic in `update-all` | `npm cache verify` (npm's own conservative GC), run from `$HOME`; then `groundwork-disk-tidy` runs `npm cache clean --force` when the cache is over 3 GiB |
 | pnpm selected stores | automatic when due in `update-all` | `groundwork-cleanup --yes` consumes strict live canonical `groundwork-repos --strict --no-cache list` discovery, accepts exact repository pins only, resolves offline, and prunes standard or explicitly trusted stores on one machine-wide cadence |
 | Package-manager report / exceptional pass | advanced | `groundwork-cleanup` is read-only; `--yes` runs due supported maintenance; `--yes --force` ignores pnpm cadence for eligible candidates and succeeds as a no-op when none exist; `--yes --clear-pending <stage>` acknowledges one intentionally unrepairable reminder without running cleanup |
 | Whole pnpm store generations | report / owner-confirmed | unmatched real `v<major>` directories are reported for review and never raw-deleted; symlinks are reported but not followed |
 | Docker ephemeral scratch resources | automatic in `update-all` | `groundwork-docker-tidy --automatic` uses canonical managed code and a verified local endpoint to enumerate only aged opted-in images and exited containers, re-check them, and remove by explicit ID; direct repair is `--yes`; no broad prune |
 | Docker legacy tagged validation images | report / owner-confirmed | `groundwork-doctor --docker` reports old unlabeled test/review/verify/spike tags; it excludes `groundwork:latest` and never deletes |
-| Docker stopped containers, dangling images, builder cache | owner-run | `groundwork-docker-cache-tidy` is daemon-wide, dry-run by default, and never invoked by `update-all` or an agent |
+| Docker build cache unused for over a week | automatic in `update-all` | `groundwork-disk-tidy` runs `docker builder prune --all --force --filter until=168h` on a verified local endpoint and the daemon's own builder; it never starts Docker |
+| Unused Docker images | ask first in `update-all` | `groundwork-disk-tidy` shows the size and runs `docker image prune --all --force` on a yes; it is checked again just before it acts |
+| Docker stopped containers, dangling images, builder cache toward a retention target | owner-run | `groundwork-docker-cache-tidy` is daemon-wide, dry-run by default, and never invoked by `update-all` or an agent |
 | On-demand cleanup entry point | owner-run front door | `groundwork-disk-clean` previews through each owner's read-only or dry-run mode and asks per category; confirmed package-manager work runs `groundwork-cleanup --yes` and confirmed Docker work runs `groundwork-docker-cache-tidy --yes`; it owns only the two rows below; never invoked by `update-all`, and it refuses to run inside an update transaction |
 | mise versions no config uses | owner-confirmed via the front door | `groundwork-disk-clean` runs `mise uninstall` on the exact versions `mise ls --prunable --json` listed, after re-reading that list and refusing if it changed |
 | Colima VM free blocks | owner-confirmed via the front door | `groundwork-disk-clean` runs `colima ssh -- sudo fstrim -a` only on a profile that is already running; no VM file is deleted, and Colima never starts for it |
 | Interactive disk-usage viewing | read-only tools | `largest` (dust) and `ncdu` everywhere; GrandPerspective from the optional Brewfile on desktop Macs when optional personal apps are on |
-| Docker volumes | out of scope | never removed by Groundwork; a dangling volume can be the only copy of a database |
-| Xcode device support / simulators | report only | doctor `--storage` points at Xcode Settings > Components and `simctl delete unavailable` |
+| Docker volumes | never touched | never removed by Groundwork; a dangling volume can be the only copy of a database. The shared helper refuses any command that names them |
+| Unavailable simulators | automatic in `update-all` | `groundwork-disk-tidy` runs `xcrun simctl delete unavailable` on a Mac |
+| Simulator runtimes older than the newest per platform | ask first in `update-all` | `groundwork-disk-tidy` lists them with sizes; versions compare as numbers, and only deletable, ready runtimes are candidates |
+| Xcode device support | report only | doctor `--storage` points at Xcode Settings > Components |
+| Trash | ask first in `update-all` | `groundwork-disk-tidy` shows the size; an item holding a Git checkout stays |
+| apt download cache | automatic in `update-all` on Linux and WSL2 | `groundwork-disk-tidy` runs `sudo -n apt-get clean` only while administrator permission is already active; otherwise it prints the command. It never prompts |
+| Disk report | automatic in `update-all`, also on its failure path | `groundwork-disk-tidy`: free space with a warning under 15%, the 10 biggest folders under `~` and `~/code`, and iPhone backups on a Mac |
 | Legacy `~/.nvm` | report only | doctor `--storage` names the intent (mise owns Node) and defers the live-owner question to `--node-toolchain` |
 | Parallels / VMs | report only | doctor `--storage` points at Parallels' own Reclaim; Groundwork never touches VM files |
 | Project caches (`.turbo`, `node_modules`, `dist`, `target`) | out of scope | each repository's own clean command |
@@ -317,6 +337,25 @@ wider.
   update failures still make the final transaction nonzero and withhold its
   success timestamp, but a failed mise lane does not suppress supported
   Homebrew/npm/pnpm maintenance after Homebrew itself completed successfully.
+- **`groundwork-disk-tidy` is a thin caller of the shared helper.** It calls
+  `core/disk-cleanup/disk-cleanup.sh` in place from the pinned core, with this
+  engine's steps in `lib/disk-tidy-steps.sh`. `update-all` runs it last, after the
+  result and receipts are final, with the machine lock released, so its questions
+  never hold the lock and its failure cannot change the result. It takes the lock
+  itself, only around its changes. A failed update still prints its read-only
+  report, since a full disk is a common reason for the failure. `--skip-maintenance`
+  skips it. Homebrew stays with `groundwork-cleanup`, and the dry run shows it.
+- **Test processes hold back every Docker and tool-cache step in `update-all`.**
+  The shared helper recognizes them (`groundwork-disk-tidy --test-runs`). The
+  disk-tidy steps stand down, and so do the earlier `npm cache verify`, `pnpm store
+  prune`, and Docker scratch steps, which report `skipped-test-run`. Those leave
+  their cadence alone, and an earlier pending repair still fails the run. A check
+  that cannot answer stands down, because it cannot rule a test run out. Homebrew
+  continues: its upgrades have already run by then. A direct `groundwork-cleanup
+  --yes` is an owner's request and does not check.
+- **Linux cleanup never asks for a password.** `sudo -n` runs only while permission
+  is already active, and otherwise the report prints the command. `update-all` does
+  not promise a distribution upgrade, so it should not be the reason for a prompt.
 - **`groundwork-disk-clean` is a front door, not a third cleanup engine.**
   Owner decision, 2026-10-28 ("Thin front door", issue #39). Package-manager
   and Docker cleanup keep exactly one implementation each:
@@ -360,6 +399,7 @@ wider.
 | pnpm store tidy | fixture-proven (hostile args, dry-run, receipt, offline refusal, symlink alias) |
 | automatic package-manager maintenance | fixture coverage committed for hostile args, stable exact pins, terminal controls, absolute trusted roots, canonical Git discovery, trusted/custom/conflicting stores, deterministic selectors, cadence/high-water/forced no-candidate no-op/pending override, exec lock adoption and nested borrowing, stale/incomplete/reused lock recovery, observation signal propagation, resistant process-tree cancellation, and helper/per-manager repair; post-review full matrix awaits CI |
 | doctor `--storage` | fixture-proven read-only + real-machine run; reporting only |
+| `groundwork-disk-tidy` | fixture-proven through the real pinned core helper with logging fake tools and a pseudo-terminal; the `update-all` stage is fixture-proven through the rendered runner; read-only dry run on one real Mac; no real cleanup has run on any machine yet |
 | `groundwork-disk-clean` front door | fixture-proven against the real `groundwork-cleanup` and `groundwork-docker-cache-tidy` with logging tool shims and a pseudo-terminal; mise output fixture captured from mise 2026.10.20, Homebrew and buildx fixtures built from upstream source formats; no real-machine run yet |
 
 ## Deferred, deliberately
@@ -380,5 +420,6 @@ wider.
   establishes an installed library surface. Extraction still needs explicit
   install-order and rendered-consumer proof, so it is tracked in the roadmap
   instead of being folded into this safety patch without those fixtures.
-- **No `groundwork-xcode-tidy` / `groundwork-worktree-tidy` commands yet**;
-  the doctor report covers the need until acting on those areas is designed.
+- **No `groundwork-worktree-tidy` command.** Each repo cleans up its own worktrees
+  and test output. Xcode device support stays with the doctor report until acting on
+  it is designed.

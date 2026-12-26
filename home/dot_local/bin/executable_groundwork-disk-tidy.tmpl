@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Target: bash 3.2+ (stock macOS /bin/bash) and GNU or BSD userland.
+
+# Regular disk cleanup at the end of update-all. The rules, never-touch list,
+# thresholds, report, and dry run live in core/disk-cleanup; this command calls
+# that helper in place from the pinned core checkout, with this engine's steps.
+# Contract: core/docs/disk-cleanup.md. Ownership: specs/storage-hygiene.md.
+
+usage() {
+  cat <<'EOF'
+Clear what its tool can rebuild, ask before anything bigger, and report the disk.
+update-all runs this last.
+
+Usage:
+  groundwork-disk-tidy               clean, ask, then report
+  groundwork-disk-tidy --dry-run     show what would be cleared; change nothing
+  groundwork-disk-tidy --report-only print only the disk report
+  groundwork-disk-tidy --test-runs   say whether test processes are running; exit 0
+                                     when they are, 10 when not, and any other status
+                                     means a test run cannot be ruled out
+  groundwork-disk-tidy -h|--help     show this help
+
+Automatic (nothing is lost; each tool rebuilds what goes):
+  npm cache                  npm cache clean --force on the path it checked, over 3 GiB
+  Docker build cache         docker builder prune, for cache unused for over a week
+  Unavailable simulators     xcrun simctl delete unavailable (Mac)
+  apt cache                  sudo -n apt-get clean (Linux and WSL2, only while
+                             administrator permission is already active)
+  Homebrew stays with groundwork-cleanup, which update-all runs earlier.
+
+Ask first (shows the size; the default is no; needs a terminal):
+  Unused Docker images       docker image prune --all
+  Older simulator runtimes   the runtimes older than the newest per platform (Mac)
+  Trash                      empties it, keeping any item that holds a Git checkout
+
+Report: free space with a warning under 15%, the 10 biggest folders under ~ and
+~/code, and iPhone backups on a Mac.
+
+Never touched: ~/.t3, ~/.aws, ~/.ssh, ~/.config/gh, Docker volumes, any pnpm store
+(only pnpm store prune), and the contents of any repo checkout or its .git.
+
+Docker and tool-cache steps stand down, and say why, while test processes run.
+Docker is never started, and a remote endpoint or builder is refused. A failed step
+is named at the end and does not change update-all's result; the next run tries it
+again.
+
+For on-demand cleanup, including mise versions and the Colima disk, use
+the separate groundwork-disk-clean.
+EOF
+}
+
+mode_args=()
+test_runs=0
+mode_seen=""
+while (($#)); do
+  case "$1" in
+    --dry-run | --report-only | --test-runs)
+      if [[ -n "$mode_seen" ]]; then
+        echo "groundwork-disk-tidy: choose one of --dry-run, --report-only, and --test-runs." >&2
+        exit 64
+      fi
+      mode_seen="$1"
+      if [[ "$1" == --test-runs ]]; then
+        test_runs=1
+      else
+        mode_args=("$1")
+      fi
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    -*)
+      echo "groundwork-disk-tidy: unknown option: $1" >&2
+      echo "Run 'groundwork-disk-tidy --help' for usage." >&2
+      exit 64
+      ;;
+    *)
+      echo "groundwork-disk-tidy: unexpected argument: $1 (this command takes no positional arguments)" >&2
+      exit 64
+      ;;
+  esac
+  shift
+done
+
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+core_helper={{ joinPath .chezmoi.workingTree "core/disk-cleanup/disk-cleanup.sh" | quote }}
+steps="$HOME/.local/share/groundwork/lib/disk-tidy-steps.sh"
+
+# Only --test-runs' 10 means no test processes are running, so this stands them down.
+if [[ ! -r "$core_helper" ]]; then
+  echo "groundwork-disk-tidy: the shared helper is missing: $core_helper" >&2
+  echo "update-all checks out the pinned core. Nothing was changed." >&2
+  exit 69
+fi
+
+if [[ "$test_runs" -eq 1 ]]; then
+  exec bash "$core_helper" test-lanes
+fi
+
+if [[ ! -r "$steps" ]]; then
+  echo "groundwork-disk-tidy: the steps file is missing: $steps" >&2
+  echo "Restore it with: chezmoi apply --exclude=scripts ~/.local/share/groundwork. Nothing was changed." >&2
+  exit 69
+fi
+
+platform="$("$HOME/.local/bin/groundwork-platform" 2>/dev/null || echo unknown)"
+case "$platform" in
+  darwin | linux | wsl2) ;;
+  *)
+    echo "groundwork-disk-tidy: unsupported or unknown platform: $platform. Nothing was changed." >&2
+    exit 1
+    ;;
+esac
+
+# Only a run that changes nothing may start inside another maintenance run. The
+# failure path of update-all asks for the report while it still holds the lock.
+if [[ -z "$mode_seen" && -n "${GROUNDWORK_UPDATE_LOCK_HELD:-}${GROUNDWORK_UPDATE_LOCK_TOKEN:-}" ]]; then
+  echo "groundwork-disk-tidy: refusing to clean inside update-all or another maintenance run." >&2
+  echo "Run it on its own after that run finishes. Nothing was changed." >&2
+  exit 75
+fi
+
+exec bash "$core_helper" run --steps "$steps" ${mode_args[@]+"${mode_args[@]}"}

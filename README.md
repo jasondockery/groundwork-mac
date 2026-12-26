@@ -134,6 +134,8 @@ Run `update-all` as the one normal machine-maintenance command. Under one machin
 
 `update-all` also reports a managed command whose first `PATH` hit is not the copy Groundwork manages. The summary names grok, codex, claude, opencode, t3, node, and pnpm when that happens, with both paths and versions and the `export PATH` command that prefers the managed directory. It does not delete the other copy. `groundwork-doctor --path-shadow` prints the same report.
 
+`update-all` ends with regular disk cleanup. It clears what each tool can rebuild (a large npm cache, Docker build cache unused for over a week, unavailable simulators, and the apt cache on Linux while administrator permission is already active), asks with sizes before unused Docker images, older simulator runtimes, and the Trash, then reports free space and the biggest folders and warns under 15% free. It cannot change the update's result, and it never touches Docker volumes, pnpm stores, credentials, or repo checkouts. While test processes run, Docker and tool-cache maintenance stands down and says why. `groundwork-disk-tidy --dry-run` shows what it would clear; `update-all --skip-maintenance` skips it.
+
 ## Customizing Without Forking
 
 Groundwork is a shared base with a personal layer. Put small personal preferences in local override files that Groundwork intentionally loads last:
@@ -233,6 +235,7 @@ groundwork-help update              # filter the command catalog
 groundwork-docs                     # open the docs from the active Groundwork source checkout
 largest ~                           # find large files/folders, then show cleanup guidance
 ncdu -x ~                           # browse disk usage interactively (q quits)
+groundwork-disk-tidy --dry-run      # what update-all's regular disk cleanup would clear; changes nothing
 groundwork-disk-clean               # on-demand cleanup front door: previews each owner, asks before each category
 groundwork-doctor                   # read-only health report, including PATH shadows, Karabiner process memory, and legacy Docker proof tags
 groundwork-karabiner-restart        # supported restart request; succeeds only after the root Core Service PID changes
@@ -267,7 +270,8 @@ with `groundwork-help maintenance`.
 Pending maintenance is normally retried by `update-all`; use
 `groundwork-cleanup --yes` to retry without repeating upgrades. `--force` is
 only a pnpm-cadence override. Retry only the label-scoped Docker lane with
-`groundwork-docker-tidy --yes`; daemon-wide Docker cleanup stays owner-run.
+`groundwork-docker-tidy --yes`. `groundwork-docker-cache-tidy` stays owner-run;
+`update-all`'s disk cleanup covers aged Docker build cache and asks before unused images.
 
 > If `chezmoi apply` says **"run chezmoi init first,"** the config template (`.chezmoi.toml.tmpl`) changed. Run `chezmoi init` (it only regenerates the config and won't re-ask questions you've already answered), then `chezmoi apply`. This is expected after pulling changes that touch the prompts or defaults.
 
@@ -320,6 +324,7 @@ home/
   dot_local/bin/executable_groundwork-platform # reports darwin / linux / wsl2 / wsl1 / wsl-unknown / unsupported
   dot_local/bin/executable_groundwork-distro # reports the distro ID; --family reports debian / fedora / arch / opensuse / unknown
   dot_local/bin/executable_largest    # guided largest-file/folder scanner over dust
+  dot_local/bin/executable_groundwork-disk-tidy.tmpl  # update-all's regular disk cleanup, over core/disk-cleanup
   dot_local/bin/executable_groundwork-disk-clean  # on-demand cleanup front door over the owning commands
   dot_local/bin/executable_groundwork-doctor # read-only machine health report
   dot_local/bin/executable_groundwork-karabiner-restart # supported restart plus root Core Service PID verification

@@ -113,6 +113,15 @@ if [[ -n "$clear_pending_stage" ]]; then
   fi
 fi
 
+# update-all sets this while test processes run, so npm and pnpm leave the stores
+# those tests are using. A direct groundwork-cleanup --yes is an owner's request
+# and does not check. The value is printed, so it must hold no control byte.
+tool_cache_stand_down="${GROUNDWORK_CLEANUP_STAND_DOWN:-}"
+if [[ "$tool_cache_stand_down" =~ [[:cntrl:]] ]]; then
+  echo "groundwork-cleanup: the internal stand-down reason is invalid." >&2
+  exit 64
+fi
+
 cleanup_receipt_fd="${GROUNDWORK_CLEANUP_RECEIPT_FD:-}"
 if [[ -n "$cleanup_receipt_fd" ]]; then
   if [[ ! "$cleanup_receipt_fd" =~ ^[3-9]$ ||
@@ -1804,7 +1813,12 @@ verify_npm_from_path() {
   exec npm cache verify
 }
 
-if [[ -n "$npm_provider" ]]; then
+if [[ -n "$npm_provider" && -n "$tool_cache_stand_down" ]]; then
+  echo
+  echo "npm"
+  echo "  Skipped because $tool_cache_stand_down. The next run tries again."
+  npm_receipt_status="skipped-test-run"
+elif [[ -n "$npm_provider" ]]; then
   echo
   echo "npm"
   npm_before=""
@@ -1865,7 +1879,12 @@ echo "pnpm"
 if [[ "$retired_discovery_pending" -eq 1 ]]; then
   echo "  Retired an earlier pnpm reminder that recorded only incomplete discovery; no store had been touched, so there was nothing to repair."
 fi
-if [[ "$pnpm_discovery_failed" -ne 0 && -f "$pending_dir/pnpm" ]]; then
+if [[ -n "$tool_cache_stand_down" ]]; then
+  # Touches no store and leaves the cadence alone, so the next run decides again.
+  # An earlier pending repair still fails the run below.
+  pnpm_receipt_status="skipped-test-run"
+  echo "  Skipped because $tool_cache_stand_down. No pnpm store was touched; the next run tries again."
+elif [[ "$pnpm_discovery_failed" -ne 0 && -f "$pending_dir/pnpm" ]]; then
   # A real earlier repair (a prune that started or failed) stays pending and
   # still fails; this run could not select stores to retry it.
   pnpm_receipt_status="failed"

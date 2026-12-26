@@ -97,6 +97,9 @@ maintenance	groundwork-cleanup --yes --clear-pending <stage>	command	executable	
 maintenance	groundwork-cleanup --yes --force	command	executable	home/dot_local/share/groundwork/commands.tsv	commands.html	no	yes	all
 maintenance	groundwork-disk-clean	command	executable	home/dot_local/share/groundwork/commands.tsv	shell.html	no	no	all
 maintenance	groundwork-disk-clean --dry-run	command	executable	home/dot_local/share/groundwork/commands.tsv	shell.html	no	no	all
+maintenance	groundwork-disk-tidy	command	executable	home/dot_local/share/groundwork/commands.tsv	commands.html	no	no	all
+maintenance	groundwork-disk-tidy --dry-run	command	executable	home/dot_local/share/groundwork/commands.tsv	commands.html	no	no	all
+maintenance	groundwork-disk-tidy --report-only	command	executable	home/dot_local/share/groundwork/commands.tsv	commands.html	no	no	all
 maintenance	groundwork-karabiner-restart	command	executable	home/dot_local/share/groundwork/commands.tsv	troubleshooting.html	no	yes	macOS desktop; requires karabiner
 maintenance	update-all --no-app-quit	command	executable	home/dot_local/share/groundwork/commands.tsv	commands.html	no	no	macOS desktop; requires brew
 maintenance	update-all --skip-maintenance	command	executable	home/dot_local/share/groundwork/commands.tsv	commands.html	no	no	all

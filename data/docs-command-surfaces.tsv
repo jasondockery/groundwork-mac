@@ -16,6 +16,9 @@ groundwork-cleanup	command	executable	all	all	-	commands.html
 groundwork-cleanup --yes	command	executable	all	all	-	commands.html
 groundwork-cleanup --yes --force	command	executable	all	all	-	commands.html
 groundwork-cleanup --yes --clear-pending <stage>	command	executable	all	all	-	troubleshooting.html
+groundwork-disk-tidy	command	executable	all	all	-	commands.html
+groundwork-disk-tidy --dry-run	command	executable	all	all	-	commands.html
+groundwork-disk-tidy --report-only	command	executable	all	all	-	commands.html
 groundwork-disk-clean	command	executable	all	all	-	shell.html
 groundwork-disk-clean --dry-run	command	executable	all	all	-	shell.html
 groundwork-configure	command	executable	all	all	-	setup.html
