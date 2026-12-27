@@ -624,7 +624,10 @@ jobs:
           context: .
           platforms: linux/amd64
           push: false
-          load: true
+          # Export directly into the containerd image store without gzip-compressing
+          # layers just to unpack them immediately (plain `load: true` spent 109.5s
+          # gzip-compressing layers in PR #205 run 52047602716).
+          outputs: type=image,compression=uncompressed,unpack=true
           tags: groundwork/scratch:ci-${{ github.run_id }}-${{ github.run_attempt }}
           labels: |
             dev.roost.ephemeral=true
