@@ -981,6 +981,8 @@ gw_brew_cancel_group() {
     sleep "$poll"
   done
   gw_brew_group_alive "$pgid" || return 0
+  # Freeze the entire group before SIGKILL so no member can fork out of the kill wave.
+  kill -STOP "-$pgid" 2>/dev/null || true
   kill -KILL "-$pgid" 2>/dev/null || true
   stopped_at="$(date +%s)"
   while gw_brew_group_alive "$pgid" \

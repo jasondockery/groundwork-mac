@@ -372,6 +372,10 @@ def stop_group(
     ):
         return True
     try:
+        os.killpg(process_group, signal.SIGSTOP)
+    except ProcessLookupError:
+        pass
+    try:
         os.killpg(process_group, signal.SIGKILL)
     except ProcessLookupError:
         if supervisor_exited_unreaped(process):
@@ -400,6 +404,10 @@ def force_stop_group(
                 process.wait()
             return True
         time.sleep(0.05)
+    try:
+        os.killpg(process_group, signal.SIGSTOP)
+    except ProcessLookupError:
+        pass
     try:
         os.killpg(process_group, signal.SIGKILL)
     except ProcessLookupError:

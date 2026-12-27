@@ -174,7 +174,7 @@ scenario_main() {
       # Model a busy kernel that takes a fraction of a second to reap after
       # SIGKILL: the group must receive its full 1s grace on the clock edge.
       kill() {
-        [[ "${1:-}" != "-KILL" ]] || return 0
+        [[ "${1:-}" != "-STOP" && "${1:-}" != "-KILL" ]] || return 0
         builtin kill "$@"
       }
       gw_brew_cancel_group "$pgid" 1 0.05 2>"$work/log" || status=$?
@@ -186,7 +186,7 @@ scenario_main() {
       pgid="$(spawn_group term-ignoring "$work")"
       wait_for "$work/ready"
       kill() {
-        [[ "${1:-}" != "-KILL" ]] || return 0
+        [[ "${1:-}" != "-STOP" && "${1:-}" != "-KILL" ]] || return 0
         builtin kill "$@"
       }
       gw_brew_cancel_group "$pgid" 1 0.05 2>"$work/log" || status=$?

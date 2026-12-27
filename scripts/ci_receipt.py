@@ -9,6 +9,7 @@ import os
 import pathlib
 import re
 import selectors
+import signal
 import stat
 import subprocess
 import sys
@@ -89,6 +90,14 @@ def _git(repo: pathlib.Path, *arguments: str) -> bytes:
 
 
 def _kill_and_reap(process: subprocess.Popen[bytes]) -> None:
+    if hasattr(os, "killpg"):
+        for sig in (getattr(signal, "SIGSTOP", None), getattr(signal, "SIGKILL", None)):
+            if sig is None:
+                continue
+            try:
+                os.killpg(process.pid, sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
     if process.poll() is None:
         process.kill()
     try:
@@ -166,6 +175,7 @@ def _git_stream_hash(
         ["git", "-C", str(repo), *arguments],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        start_new_session=(os.name == "posix"),
     )
     output_digest = hashlib.sha256()
     output_bytes = 0
@@ -187,6 +197,7 @@ def _git_nul_paths(
         ["git", "-C", str(repo), *arguments],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        start_new_session=(os.name == "posix"),
     )
     pending = b""
     for chunk in _bounded_stdout_chunks(process, label=label):

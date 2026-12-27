@@ -218,7 +218,7 @@ scenario_main() {
   if [[ "$scenario" == cancel-kill-edge ]]; then
     # A KILL that is not yet confirmed: the tree must get its full grace to drain.
     kill() {
-      [[ "${1:-}" != "-KILL" ]] || return 0
+      [[ "${1:-}" != "-STOP" && "${1:-}" != "-KILL" ]] || return 0
       builtin kill "$@"
     }
   fi

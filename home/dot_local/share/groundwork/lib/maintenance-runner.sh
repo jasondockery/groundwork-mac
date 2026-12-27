@@ -111,6 +111,8 @@ bounded_shutdown() {
     sleep "$poll_seconds"
   done
   if bounded_live_tree "$child" "$pgid"; then
+    # Freeze the entire group before SIGKILL so no member can fork out of the kill wave.
+    bounded_kill "$child" "$pgid" STOP
     bounded_kill "$child" "$pgid" KILL
   fi
   stopped_at="$(date +%s)"

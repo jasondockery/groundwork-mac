@@ -223,6 +223,8 @@ if [[ "${GROUNDWORK_VALIDATION_DEADLINE_PARENT:-}" != "$PPID" ]]; then
     ${original_arguments[@]+"${original_arguments[@]}"}
 fi
 out_dir="$(mktemp -d "${TMPDIR:-/tmp}/groundwork-rendered.XXXXXX")"
+validation_tmux_sockets_file="$out_dir/tmux-sockets"
+: >"$validation_tmux_sockets_file"
 timing_rows="$out_dir/validation-timings.tsv"
 : >"$timing_rows"
 copylast_control_pids=()
@@ -340,7 +342,7 @@ fail() {
   # abandoning the receipt if the first TERM was consumed inside a sourced
   # bounded runner's swapped trap.
   validation_terminating=1
-  trap '' TERM
+  trap '' INT TERM
   fail_reason="$1"
   echo "$1" >&2
   exit 1
@@ -536,6 +538,25 @@ terminate_process_tree() {
   done
 }
 
+register_validation_tmux_socket() {
+  local sock="${1:-}"
+  [[ -n "$sock" ]] || return 0
+  if [[ -n "${validation_tmux_sockets_file:-}" ]]; then
+    printf '%s\n' "$sock" >>"$validation_tmux_sockets_file"
+  fi
+}
+
+cleanup_validation_tmux_sockets() {
+  local sock
+  if [[ -n "${validation_tmux_sockets_file:-}" && -f "$validation_tmux_sockets_file" ]]; then
+    while IFS= read -r sock || [[ -n "$sock" ]]; do
+      [[ -n "$sock" ]] || continue
+      tmux -L "$sock" kill-server 2>/dev/null || true
+    done <"$validation_tmux_sockets_file"
+    : >"$validation_tmux_sockets_file" 2>/dev/null || true
+  fi
+}
+
 report_and_cleanup() {
   # First, before anything a pending TERM could interrupt: the suite TERM trap
   # becomes a no-op. The first TERM may have been consumed by a trap a sourced
@@ -547,8 +568,8 @@ report_and_cleanup() {
   local platform_label platform_arch budget_state report_failed tree_changed
   local passed_count skipped_count failed_count cancelled_count source_observation_complete tree_summary
   local canonical_checks_expected canonical_checks_observed
-  # A late or external TERM must not cut this receipt-writing cleanup short.
-  trap '' TERM
+  # A late or external INT/TERM must not cut this receipt-writing cleanup short.
+  trap '' INT TERM
   if [[ "$status" -ne 0 && -z "$fail_reason" ]]; then
     fail_reason="line $failed_line exited $status: $failed_command"
     echo "validate-groundwork: $current_check failed at line $failed_line: $failed_command (exit $status)" >&2
@@ -573,6 +594,7 @@ report_and_cleanup() {
   if [[ -n "${copylast_socket:-}" ]]; then
     tmux -L "$copylast_socket" kill-server 2>/dev/null || true
   fi
+  cleanup_validation_tmux_sockets
   validation_finished_epoch="$(date +%s)"
   total_duration=$((validation_finished_epoch - validation_started_epoch))
   case "$(uname -s 2>/dev/null || true)" in
@@ -807,7 +829,14 @@ trap 'report_and_cleanup "$?" "$LINENO" "$BASH_COMMAND"' EXIT
 validation_terminating=0
 trap 'if [[ "$validation_terminating" -eq 0 ]]; then
   validation_terminating=1
-  trap "" TERM
+  trap "" INT TERM
+  fail_reason="the suite received INT during $current_check (interrupted)"
+  echo "validate-groundwork: $fail_reason" >&2
+  exit 130
+fi' INT
+trap 'if [[ "$validation_terminating" -eq 0 ]]; then
+  validation_terminating=1
+  trap "" INT TERM
   fail_reason="the suite received TERM during $current_check (hard deadline or cancellation)"
   echo "validate-groundwork: $fail_reason" >&2
   exit 143
@@ -1064,6 +1093,7 @@ policy_shutdown() {
     ticks=$((ticks + 1))
   done
   if policy_live_group_members "$pgid"; then
+    kill -STOP -- "-$pgid" 2>/dev/null || true
     kill -KILL -- "-$pgid" 2>/dev/null || true
   fi
   ticks=0
@@ -1273,6 +1303,8 @@ scripts = [
     "tests/test_ci_install_linux_tools.py",
     "tests/test_docker_build_affected.py",
     "tests/test_syncthing_obsidian.py",
+    "tests/test_validate_tmux_cleanup.py",
+    "tests/test_timeout_pgid_teardown.py",
 ]
 
 def run_one(path: str) -> tuple[str, int, str, str]:
@@ -11810,6 +11842,7 @@ path.write_text(path.read_text().replace(".chezmoi.os", json.dumps(sys.argv[2]))
 PYTHON
       fi
       prompt_command="chezmoi init --source $prompt_dir/src"
+      register_validation_tmux_socket "$prompt_socket"
       tmux -L "$prompt_socket" new-session -d -x 120 -y 24 -c "$prompt_dir" /bin/sh
       # HOME alone does not isolate chezmoi: Groundwork exports XDG_CONFIG_HOME,
       # and chezmoi reads its config from there first, so the machine's real saved
@@ -12267,6 +12300,7 @@ KRXS
     mkdir -p "$gc_ttync/xdg"
     gc_ncsock="groundwork-gcnc-$$"
     gc_ncout="$gc_ttync/out"
+    register_validation_tmux_socket "$gc_ncsock"
     tmux -L "$gc_ncsock" new-session -d -x 100 -y 30 \
       "sleep 1; XDG_CONFIG_HOME='$gc_ttync/xdg' bash '$PWD/$gc_bin'; sleep 2"
     tmux -L "$gc_ncsock" pipe-pane -t 0 -o "cat >> '$gc_ncout'"
@@ -12302,6 +12336,7 @@ KRXS
     gc_apply_index=$((gc_field_count + 1))
     gc_sock="groundwork-gc-$$"
     gc_out="$gc_dir/out"
+    register_validation_tmux_socket "$gc_sock"
     tmux -L "$gc_sock" new-session -d -x 115 -y 45 \
       "XDG_CONFIG_HOME='$gc_dir/xdg' bash '$PWD/$gc_bin'; sleep 8"
     tmux -L "$gc_sock" pipe-pane -t 0 -o "cat >> '$gc_out'"
@@ -12396,17 +12431,19 @@ EOF
     run_gc_focus_session() { # fixture name extra-env
       local directory="$1" extra_env="${2:-}" socket="groundwork-gcf-${RANDOM}-$$"
       local output="$directory/out"
+      register_validation_tmux_socket "$socket"
       tmux -L "$socket" new-session -d -x 115 -y 45 \
-        "sleep 1; env HOME='$directory/home' XDG_CONFIG_HOME='$directory/xdg' PATH='$gc_focus/bin:$PATH' GROUNDWORK_REAL_CHEZMOI='$gc_focus_real_chezmoi' GROUNDWORK_CONFIGURE_APPLY_LOG='$directory/apply-log' $extra_env '$gc_bash' '$PWD/$gc_bin' --release-posture preview && echo complete > '$directory/session-complete'; sleep 4"
-      tmux -L "$socket" pipe-pane -t 0 -o "cat >> '$output'"
+        "sleep 1; env HOME='$directory/home' XDG_CONFIG_HOME='$directory/xdg' PATH='$gc_focus/bin:$PATH' GROUNDWORK_REAL_CHEZMOI='$gc_focus_real_chezmoi' GROUNDWORK_CONFIGURE_APPLY_LOG='$directory/apply-log' $extra_env '$gc_bash' '$PWD/$gc_bin' --release-posture preview && echo complete > '$directory/session-complete'; sleep 4" || return $?
+      tmux -L "$socket" pipe-pane -t 0 -o "cat >> '$output'" || return $?
       printf '%s\n' "$socket"
     }
     run_gc_main_session() { # fixture directory
       local directory="$1" socket="groundwork-gcm-${RANDOM}-$$"
       local output="$directory/out"
+      register_validation_tmux_socket "$socket"
       tmux -L "$socket" new-session -d -x 115 -y 45 \
-        "sleep 1; env HOME='$directory/home' XDG_CONFIG_HOME='$directory/xdg' PATH='$gc_focus/bin:$PATH' GROUNDWORK_REAL_CHEZMOI='$gc_focus_real_chezmoi' GROUNDWORK_CONFIGURE_APPLY_LOG='$directory/apply-log' '$gc_bash' '$PWD/$gc_bin' && echo complete > '$directory/session-complete'; sleep 4"
-      tmux -L "$socket" pipe-pane -t 0 -o "cat >> '$output'"
+        "sleep 1; env HOME='$directory/home' XDG_CONFIG_HOME='$directory/xdg' PATH='$gc_focus/bin:$PATH' GROUNDWORK_REAL_CHEZMOI='$gc_focus_real_chezmoi' GROUNDWORK_CONFIGURE_APPLY_LOG='$directory/apply-log' '$gc_bash' '$PWD/$gc_bin' && echo complete > '$directory/session-complete'; sleep 4" || return $?
+      tmux -L "$socket" pipe-pane -t 0 -o "cat >> '$output'" || return $?
       printf '%s\n' "$socket"
     }
     # Accept: posture moves, and the promoted config is a fresh render, so the
@@ -13116,6 +13153,7 @@ ZSH
   }
   mkdir -p "$paste_dir"
   printf "printf 'PASTE-SUBMITTED\\n' >'%s'\n" "$paste_marker" >"$paste_buffer"
+  register_validation_tmux_socket "$paste_socket"
   tmux -L "$paste_socket" -f /dev/null new-session -d -x 100 -y 20 \
     "env PS1='GROUNDWORK-PASTE> ' zsh -f" \
     || paste_fail "the bracketed-paste fixture could not start an isolated zsh"
@@ -13208,6 +13246,7 @@ ZSH
     grep -vE "run '.*tpm'|@plugin|@continuum|@resurrect|@catppuccin|@vim_navigator|source-file .*plugins|catppuccin|status-left|status-right|status-interval" \
       "$tcm_dir/full.conf" >"$tcm_dir/core.conf"
     tcm_sock="groundwork-tcm-$$"
+    register_validation_tmux_socket "$tcm_sock"
     if tmux -L "$tcm_sock" -f "$tcm_dir/core.conf" new-session -d -x 80 -y 24 2>"$tcm_dir/err"; then
       [[ "$(tmux -L "$tcm_sock" show -sv set-clipboard)" == external ]] \
         || fail "set-clipboard must resolve to external in a live server"
@@ -13268,6 +13307,7 @@ ZSH
       # deleting the old `unbind`: a fresh server passes either way, so only this
       # fixture catches a future "just remove the unbind" regression.
       tcm_legacy="groundwork-tcm-legacy-$$"
+      register_validation_tmux_socket "$tcm_legacy"
       if tmux -L "$tcm_legacy" -f /dev/null new-session -d -x 80 -y 24 2>/dev/null; then
         tmux -L "$tcm_legacy" unbind-key -T copy-mode-vi MouseDragEnd1Pane 2>/dev/null || true
         if tmux -L "$tcm_legacy" list-keys -T copy-mode-vi 2>/dev/null | grep -qw MouseDragEnd1Pane; then
@@ -14584,6 +14624,7 @@ SH
 badge 󰀵 in output text
 READY-A
 EOF
+    register_validation_tmux_socket "$copylast_socket"
     # shellcheck disable=SC2097,SC2098
     LC_ALL="${copylast_locale:-${LC_ALL:-}}" LANG="${copylast_locale:-${LANG:-}}" \
       tmux -L "$copylast_socket" -f "$copylast_dir/tmux.conf" new-session -d -x 200 -y 50 \

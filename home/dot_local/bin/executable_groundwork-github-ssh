@@ -143,22 +143,35 @@ sha256_file() { # SHA-256 hex of a file, or "-" when it does not exist
 
 # A stalled SSH handshake is exactly the failure this command exists for, and
 # ConnectTimeout does not bound it (the TCP connect can succeed first). Every
-# probe runs under this watchdog: TERM, a short grace, then KILL, bounded reap.
+# probe runs in its own process group under this watchdog: TERM, a short grace,
+# then STOP -> KILL on the whole group, bounded reap.
 run_bounded() {
-  local deadline="$1" out="$2"
+  local deadline="$1" out="$2" monitor_was_on=0
   shift 2
+  case "$-" in
+    *m*) monitor_was_on=1 ;;
+  esac
+  set -m
   "$@" >"$out" 2>&1 &
   local pid=$!
+  local pgid="$pid"
+  if [[ "$monitor_was_on" -eq 1 ]]; then
+    set -m
+  else
+    set +m
+  fi
   local waited=0
   while kill -0 "$pid" 2>/dev/null; do
     if ((waited >= deadline * 10)); then
-      kill "$pid" 2>/dev/null || true
+      kill -TERM -- "-$pgid" 2>/dev/null || true
       local grace=0
-      while kill -0 "$pid" 2>/dev/null && ((grace < 10)); do
+      while kill -0 -- "-$pgid" 2>/dev/null && ((grace < 10)); do
         sleep 0.1
         grace=$((grace + 1))
       done
-      kill -9 "$pid" 2>/dev/null || true
+      # Freeze the entire group before SIGKILL so no member can fork out of the kill wave.
+      kill -STOP -- "-$pgid" 2>/dev/null || true
+      kill -KILL -- "-$pgid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
       return 124
     fi

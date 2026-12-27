@@ -614,7 +614,7 @@ gui_session() {
 # observed not to exit in a scrubbed Linux environment), so this does not
 # depend on launch behavior.
 brave_intact() {
-  local app="$applications_dir/Brave Browser.app" pid="" waited=0 limit=0
+  local app="$applications_dir/Brave Browser.app" pid="" pgid="" waited=0 limit=0 grace=0 monitor_was_on=0
   local timeout="${GROUNDWORK_BRAVE_CHECK_TIMEOUT:-30}"
   python3 - "$app/Contents/Info.plist" <<'PY' || return 1
 import plistlib, sys
@@ -623,11 +623,29 @@ with open(sys.argv[1], "rb") as handle:
 sys.exit(0 if isinstance(version, str) and version else 1)
 PY
   limit=$((timeout * 10))
+  case "$-" in
+    *m*) monitor_was_on=1 ;;
+  esac
+  set -m
   codesign --verify --deep --strict "$app" >/dev/null 2>&1 &
   pid=$!
+  pgid="$pid"
+  if [[ "$monitor_was_on" -eq 1 ]]; then
+    set -m
+  else
+    set +m
+  fi
   while kill -0 "$pid" 2>/dev/null; do
     if ((waited >= limit)); then
-      kill "$pid" 2>/dev/null || true
+      kill -TERM -- "-$pgid" 2>/dev/null || true
+      grace=0
+      while kill -0 -- "-$pgid" 2>/dev/null && ((grace < 10)); do
+        sleep 0.1
+        grace=$((grace + 1))
+      done
+      # Freeze the entire group before SIGKILL so no member can fork out of the kill wave.
+      kill -STOP -- "-$pgid" 2>/dev/null || true
+      kill -KILL -- "-$pgid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
       return 1
     fi

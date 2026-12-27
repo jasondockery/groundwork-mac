@@ -183,7 +183,7 @@ if [[ -f "$accounts_file" ]]; then
   done <"$accounts_file"
 fi
 
-gh_bin="$(bash "$helper_script" gh-path 2>/dev/null || true)"
+gh_bin="$(bash "$helper_script" gh-path --after-dir "$wrapper_dir" 2>/dev/null || true)"
 if [[ -z "$gh_bin" || ! -x "$gh_bin" ]]; then
   say "gh not found; skipped owner-routed GitHub HTTPS setup (existing git config left unchanged)."
   exit 0
