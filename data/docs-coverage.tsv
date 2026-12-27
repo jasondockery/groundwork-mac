@@ -6,6 +6,7 @@ daily	chezmoi edit <file>	command	external-command	home/dot_local/share/groundwo
 daily	chezmoi update --init	command	external-command	home/dot_local/share/groundwork/commands.tsv	setup.html	yes	no	all
 daily	groundwork-colima-start	command	executable	home/dot_local/share/groundwork/commands.tsv	commands.html	no	yes	macos all; requires colima
 daily	groundwork-configure	command	executable	home/dot_local/share/groundwork/commands.tsv	setup.html	yes	yes	all
+daily	groundwork-dev-exclusions	command	executable	home/dot_local/share/groundwork/commands.tsv	setup.html	no	no	macos all
 daily	groundwork-distro [--family]	command	executable	home/dot_local/share/groundwork/commands.tsv	platforms.html	no	no	Linux/WSL
 daily	groundwork-docker-cache-tidy	command	executable	home/dot_local/share/groundwork/commands.tsv	platforms.html	no	no	all; requires docker
 daily	groundwork-docker-cache-tidy --yes	command	executable	home/dot_local/share/groundwork/commands.tsv	platforms.html	no	no	all; requires docker
@@ -18,6 +19,7 @@ daily	groundwork-doctor --ai-tools	command	executable	home/dot_local/share/groun
 daily	groundwork-doctor --always-on-apps	command	executable	home/dot_local/share/groundwork/commands.tsv	platforms.html	no	no	macOS desktop
 daily	groundwork-doctor --commit-identity	command	executable	home/dot_local/share/groundwork/commands.tsv	platforms.html	no	no	all
 daily	groundwork-doctor --docker	command	executable	home/dot_local/share/groundwork/commands.tsv	platforms.html	no	no	all; requires docker
+daily	groundwork-doctor --exclusions	command	executable	home/dot_local/share/groundwork/commands.tsv	platforms.html	no	no	macos all
 daily	groundwork-doctor --github-https	command	executable	home/dot_local/share/groundwork/commands.tsv	platforms.html	no	no	all
 daily	groundwork-doctor --karabiner	command	executable	home/dot_local/share/groundwork/commands.tsv	platforms.html	no	yes	macOS desktop
 daily	groundwork-doctor --node-toolchain	command	executable	home/dot_local/share/groundwork/commands.tsv	platforms.html	no	yes	all

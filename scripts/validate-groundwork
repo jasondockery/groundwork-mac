@@ -1257,6 +1257,7 @@ scripts = [
     "scripts/test-remote-desktop",
     "tests/test_imessage_gateway.py",
     "tests/test_spotlight_exclusions.py",
+    "tests/test_dev_exclusions.py",
     "tests/test_stay_awake.py",
     "tests/test_local_inference.py",
     "tests/test_antigravity.py",

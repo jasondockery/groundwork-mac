@@ -1,0 +1,1392 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# macOS Developer & AI Exclusion Check.
+# Keeps high-churn developer and AI directories out of Time Machine (user-space
+# sticky exclusions, no sudo) and drops .metadata_never_index markers without
+# touching user files. Also provides quiet-when-clean read-only advisories for
+# iCloud Desktop/Documents repos and the three GUI-gated macOS exclusions:
+# Spotlight Search Privacy, Developer Tools (kTCCServiceDeveloperTool), and
+# Apple Intelligence & Siri (com.apple.suggestions).
+#
+# Compatible with macOS stock Bash 3.2 (no associative arrays, no mapfile,
+# no ${var,,}).
+
+usage() {
+  cat <<'EOF'
+macOS Developer & AI Exclusion Check (user-space, no sudo, quiet when clean).
+
+Usage:
+  groundwork-dev-exclusions [status]
+  groundwork-dev-exclusions check [--quiet]
+  groundwork-dev-exclusions apply [--quiet] [--no-advisories]
+  groundwork-dev-exclusions ack --all
+  groundwork-dev-exclusions ack devtools (--all | <app-or-bundle-id>...)
+  groundwork-dev-exclusions ack spotlight (--all | <path>...)
+  groundwork-dev-exclusions ack siri (--all | <app-or-bundle-id>...)
+  groundwork-dev-exclusions reset-ack [--yes]
+  groundwork-dev-exclusions -h | --help
+
+Actions:
+  status        Read-only summary for groundwork-doctor and manual inspection.
+                Changes nothing.
+  check         Read-only check. With --quiet, prints nothing when every
+                exclusion, marker, and advisory is clean or acknowledged.
+  apply         Idempotently add sticky user-space Time Machine exclusions
+                (tmutil addexclusion, no sudo) and empty .metadata_never_index
+                files for existing dev/AI churn directories, then run
+                advisories (unless --no-advisories). Never creates missing
+                directories, never removes exclusions, and never modifies or
+                deletes user files.
+  ack           Record local acknowledgments in
+                ~/.local/state/groundwork/dev-exclusions-ack.tsv so GUI-gated
+                advisories stay quiet once granted or intentionally skipped.
+  reset-ack     Preview (or with --yes, clear) saved acknowledgments.
+EOF
+}
+
+# --- Parse ALL arguments before any platform probe or side effect ---
+
+action="status"
+quiet=0
+no_advisories=0
+confirmed=0
+ack_category=""
+ack_all=0
+ack_targets=()
+
+if [[ $# -gt 0 ]]; then
+  case "$1" in
+    -h | --help)
+      if [[ $# -gt 1 ]]; then
+        echo "groundwork-dev-exclusions: unexpected argument after $1: $2" >&2
+        exit 64
+      fi
+      usage
+      exit 0
+      ;;
+    status | check | apply | ack | reset-ack)
+      action="$1"
+      shift
+      ;;
+    -*)
+      echo "groundwork-dev-exclusions: unknown option: $1" >&2
+      echo "Run 'groundwork-dev-exclusions --help' for usage." >&2
+      exit 64
+      ;;
+    *)
+      echo "groundwork-dev-exclusions: unknown action: $1" >&2
+      echo "Run 'groundwork-dev-exclusions --help' for usage." >&2
+      exit 64
+      ;;
+  esac
+fi
+
+case "$action" in
+  status)
+    if [[ $# -gt 0 ]]; then
+      case "$1" in
+        -h | --help)
+          usage
+          exit 0
+          ;;
+        -*)
+          echo "groundwork-dev-exclusions: unknown option for status: $1" >&2
+          exit 64
+          ;;
+        *)
+          echo "groundwork-dev-exclusions: unexpected argument for status: $1" >&2
+          exit 64
+          ;;
+      esac
+    fi
+    ;;
+  check)
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --quiet) quiet=1 ;;
+        -h | --help)
+          usage
+          exit 0
+          ;;
+        -*)
+          echo "groundwork-dev-exclusions: unknown option for check: $1" >&2
+          exit 64
+          ;;
+        *)
+          echo "groundwork-dev-exclusions: unexpected argument for check: $1" >&2
+          exit 64
+          ;;
+      esac
+      shift
+    done
+    ;;
+  apply)
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --quiet) quiet=1 ;;
+        --no-advisories) no_advisories=1 ;;
+        -h | --help)
+          usage
+          exit 0
+          ;;
+        -*)
+          echo "groundwork-dev-exclusions: unknown option for apply: $1" >&2
+          exit 64
+          ;;
+        *)
+          echo "groundwork-dev-exclusions: unexpected argument for apply: $1" >&2
+          exit 64
+          ;;
+      esac
+      shift
+    done
+    ;;
+  ack)
+    if [[ $# -eq 0 ]]; then
+      echo "groundwork-dev-exclusions: ack requires --all or a category (devtools, spotlight, siri)." >&2
+      exit 64
+    fi
+    case "$1" in
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --all)
+        if [[ $# -gt 1 ]]; then
+          echo "groundwork-dev-exclusions: unexpected argument after --all: $2" >&2
+          exit 64
+        fi
+        ack_category="all"
+        ack_all=1
+        ;;
+      devtools | spotlight | siri)
+        ack_category="$1"
+        shift
+        if [[ $# -eq 0 ]]; then
+          echo "groundwork-dev-exclusions: ack $ack_category requires --all or at least one target." >&2
+          exit 64
+        fi
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            --all) ack_all=1 ;;
+            -h | --help)
+              usage
+              exit 0
+              ;;
+            -*)
+              echo "groundwork-dev-exclusions: unknown option for ack $ack_category: $1" >&2
+              exit 64
+              ;;
+            *)
+              ack_targets+=("$1")
+              ;;
+          esac
+          shift
+        done
+        if [[ "$ack_all" -eq 1 && "${#ack_targets[@]}" -gt 0 ]]; then
+          echo "groundwork-dev-exclusions: --all cannot be combined with explicit targets." >&2
+          exit 64
+        fi
+        ;;
+      -*)
+        echo "groundwork-dev-exclusions: unknown option for ack: $1" >&2
+        exit 64
+        ;;
+      *)
+        echo "groundwork-dev-exclusions: unknown ack category: $1 (expected devtools, spotlight, or siri)" >&2
+        exit 64
+        ;;
+    esac
+    ;;
+  reset-ack)
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --yes) confirmed=1 ;;
+        -h | --help)
+          usage
+          exit 0
+          ;;
+        -*)
+          echo "groundwork-dev-exclusions: unknown option for reset-ack: $1" >&2
+          exit 64
+          ;;
+        *)
+          echo "groundwork-dev-exclusions: unexpected argument for reset-ack: $1" >&2
+          exit 64
+          ;;
+      esac
+      shift
+    done
+    ;;
+esac
+
+# --- Platform gate ---
+
+if command -v omarchy >/dev/null 2>&1; then
+  echo "Use groundwork-omarchy-mac-arm64; never apply this engine on Omarchy. Nothing was changed." >&2
+  exit 1
+fi
+
+os_name="${GROUNDWORK_DEV_EXCLUSIONS_OS:-$(uname -s 2>/dev/null || echo unknown)}"
+if [[ "$os_name" != "Darwin" ]]; then
+  if [[ "$quiet" -eq 0 ]]; then
+    echo "macOS Developer & AI exclusions apply only on macOS; nothing was changed."
+  fi
+  exit 0
+fi
+
+# --- Shared paths and pure helpers ---
+
+state_dir() {
+  printf '%s/groundwork\n' "${XDG_STATE_HOME:-$HOME/.local/state}"
+}
+
+ack_file() {
+  printf '%s/dev-exclusions-ack.tsv\n' "$(state_dir)"
+}
+
+spotlight_record_file() {
+  printf '%s/spotlight-exclusions.tsv\n' "$(state_dir)"
+}
+
+spotlight_opt_out_file() {
+  printf '%s/spotlight-exclusions-off\n' "$(state_dir)"
+}
+
+spotlight_plist_file() {
+  printf '%s\n' "${GROUNDWORK_SPOTLIGHT_PLIST:-/System/Volumes/Data/.Spotlight-V100/VolumeConfiguration.plist}"
+}
+
+tcc_db_file() {
+  printf '%s\n' "${GROUNDWORK_DEV_EXCLUSIONS_TCC_DB:-/Library/Application Support/com.apple.TCC/TCC.db}"
+}
+
+app_dirs_spec() {
+  printf '%s\n' "${GROUNDWORK_DEV_EXCLUSIONS_APP_DIRS:-/Applications:$HOME/Applications:/System/Applications/Utilities}"
+}
+
+expand_tilde() {
+  local raw="$1"
+  case "$raw" in
+    \~) printf '%s\n' "$HOME" ;;
+    \~/*) printf '%s/%s\n' "$HOME" "${raw#\~/}" ;;
+    *) printf '%s\n' "$raw" ;;
+  esac
+}
+
+resolve_code_dir() {
+  if [[ -n "${GROUNDWORK_CODE_DIR:-}" ]]; then
+    expand_tilde "$GROUNDWORK_CODE_DIR"
+    return 0
+  fi
+  local config="${XDG_CONFIG_HOME:-$HOME/.config}/chezmoi/chezmoi.toml"
+  local stored=""
+  if [[ -r "$config" && -f "$config" ]]; then
+    stored="$(awk '
+      /^[[:space:]]*\[[^]#]*\][[:space:]]*$/ {
+        s = $0
+        sub(/^[[:space:]]*\[/, "", s)
+        sub(/\][[:space:]]*$/, "", s)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+        in_data = (s == "data")
+        next
+      }
+      in_data && /^[[:space:]]*code_dir[[:space:]]*=[[:space:]]*"[^"\\]*"/ {
+        line = $0
+        sub(/^[^"]*"/, "", line)
+        sub(/".*$/, "", line)
+        if (length(line) > 0) {
+          print line
+          exit
+        }
+      }
+    ' "$config" 2>/dev/null || true)"
+  fi
+  expand_tilde "${stored:-~/code}"
+}
+
+normalize_path() {
+  local p="$1"
+  if [[ "$p" == "/System/Volumes/Data" || "$p" == "/System/Volumes/Data/" ]]; then
+    printf '/\n'
+    return 0
+  fi
+  case "$p" in
+    /System/Volumes/Data/*) p="${p#/System/Volumes/Data}" ;;
+  esac
+  while [[ "$p" != "/" && "$p" == */ ]]; do
+    p="${p%/}"
+  done
+  printf '%s\n' "${p:-/}"
+}
+
+lowercase() {
+  printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+}
+
+path_key() {
+  lowercase "$(normalize_path "$1")"
+}
+
+real_dir_path() {
+  local d="$1"
+  if [[ -d "$d" ]]; then
+    (cd -P -- "$d" 2>/dev/null && pwd -P) || printf '%s\n' "$d"
+  else
+    printf '%s\n' "$d"
+  fi
+}
+
+shell_quote() {
+  local s="$1"
+  if [[ "$s" =~ ^[A-Za-z0-9_./:@%+=,-]+$ ]]; then
+    printf '%s' "$s"
+  else
+    printf "'%s'" "${s//\'/\'\\\'\'}"
+  fi
+}
+
+display_path() {
+  local p="$1"
+  case "$p" in
+    "$HOME") printf '%s\n' '~' ;;
+    "$HOME/"*) printf '%s/%s\n' '~' "${p#"$HOME/"}" ;;
+    *) printf '%s\n' "$p" ;;
+  esac
+}
+
+# --- Ack state helpers ---
+
+ack_contains() {
+  local category="$1" key="$2" file
+  file="$(ack_file)"
+  [[ -r "$file" && -f "$file" && ! -L "$file" ]] || return 1
+  local target_key
+  target_key="$(lowercase "$key")"
+  local line_cat line_key
+  while IFS=$'\t' read -r line_cat line_key; do
+    [[ -n "$line_cat" && -n "$line_key" ]] || continue
+    if [[ "$line_cat" == "$category" && "$(lowercase "$line_key")" == "$target_key" ]]; then
+      return 0
+    fi
+  done <"$file"
+  return 1
+}
+
+ack_add_entry() {
+  local category="$1" key="$2" dir file tmp
+  if ack_contains "$category" "$key"; then
+    return 0
+  fi
+  dir="$(state_dir)"
+  file="$(ack_file)"
+  if [[ -L "$file" || (-e "$file" && ! -f "$file") ]]; then
+    echo "groundwork-dev-exclusions: refusing to modify non-regular state file: $file" >&2
+    return 1
+  fi
+  mkdir -p "$dir"
+  chmod 700 "$dir" 2>/dev/null || true
+  tmp="$(mktemp "$dir/.dev-exclusions-ack.XXXXXX")"
+  chmod 600 "$tmp"
+  if [[ -r "$file" && -f "$file" ]]; then
+    cat "$file" >"$tmp"
+  fi
+  printf '%s\t%s\n' "$category" "$key" >>"$tmp"
+  LC_ALL=C sort -u "$tmp" >"${tmp}.sorted"
+  chmod 600 "${tmp}.sorted"
+  mv -f -- "${tmp}.sorted" "$file"
+  rm -f -- "$tmp"
+}
+
+# --- Target directory lists ---
+
+tm_target_dirs() {
+  printf '%s\n' \
+    "$HOME/.t3" \
+    "$HOME/worktrees" \
+    "$HOME/.sworps-worktrees" \
+    "$HOME/.pnpm-store" \
+    "$HOME/.colima" \
+    "$HOME/.orbstack"
+}
+
+marker_target_dirs() {
+  printf '%s\n' \
+    "$HOME/.t3" \
+    "$HOME/.t3/worktrees" \
+    "$HOME/worktrees" \
+    "$HOME/.sworps-worktrees" \
+    "$HOME/.pnpm-store" \
+    "$HOME/.colima" \
+    "$HOME/.orbstack"
+}
+
+spotlight_visible_roots() {
+  local cdir root real seen="" key
+  cdir="$(resolve_code_dir)"
+  for root in "$cdir" "$HOME/worktrees" "$HOME/Library/pnpm"; do
+    [[ -d "$root" ]] || continue
+    # Skip hidden dot-folders per #145: macOS Spotlight skips them by default.
+    case "$(basename "$root")" in
+      .*) continue ;;
+    esac
+    real="$(real_dir_path "$root")"
+    key="$(path_key "$real")"
+    case "$seen" in
+      *"|$key|"*) continue ;;
+    esac
+    seen="${seen}|${key}|"
+    printf '%s\n' "$real"
+  done
+}
+
+# --- Check 1: Time Machine user-space sticky exclusions ---
+
+tm_included=()
+tm_excluded=()
+tm_applied=()
+tm_unknown=()
+tm_unavailable=0
+
+run_timemachine_check() {
+  local do_apply="$1"
+  tm_included=()
+  tm_excluded=()
+  tm_applied=()
+  tm_unknown=()
+  tm_unavailable=0
+
+  if ! command -v tmutil >/dev/null 2>&1; then
+    tm_unavailable=1
+    return 0
+  fi
+
+  local dir out
+  while IFS= read -r dir; do
+    [[ -d "$dir" ]] || continue
+    out="$(tmutil isexcluded "$dir" 2>&1 || true)"
+    case "$out" in
+      "[Excluded]"*)
+        tm_excluded+=("$dir")
+        ;;
+      "[Included]"*)
+        if [[ "$do_apply" -eq 1 ]]; then
+          if tmutil addexclusion "$dir" >/dev/null 2>&1; then
+            tm_applied+=("$dir")
+            tm_excluded+=("$dir")
+          else
+            tm_unknown+=("$dir (tmutil addexclusion failed)")
+            echo "Groundwork: warning: tmutil addexclusion failed for $(display_path "$dir")." >&2
+          fi
+        else
+          tm_included+=("$dir")
+        fi
+        ;;
+      *)
+        tm_unknown+=("$dir (unreadable tmutil isexcluded status)")
+        ;;
+    esac
+  done < <(tm_target_dirs)
+}
+
+# --- Check 2: .metadata_never_index markers ---
+
+marker_present=()
+marker_missing=()
+marker_created=()
+marker_nonregular=()
+
+run_marker_check() {
+  local do_apply="$1"
+  marker_present=()
+  marker_missing=()
+  marker_created=()
+  marker_nonregular=()
+
+  local dir marker
+  while IFS= read -r dir; do
+    [[ -d "$dir" ]] || continue
+    marker="$dir/.metadata_never_index"
+    if [[ -L "$marker" || (-e "$marker" && ! -f "$marker") ]]; then
+      marker_nonregular+=("$marker")
+    elif [[ -f "$marker" ]]; then
+      marker_present+=("$dir")
+    else
+      if [[ "$do_apply" -eq 1 ]]; then
+        if : >"$marker" 2>/dev/null; then
+          marker_created+=("$dir")
+          marker_present+=("$dir")
+        else
+          marker_missing+=("$dir")
+          echo "Groundwork: warning: could not create $(display_path "$marker")." >&2
+        fi
+      else
+        marker_missing+=("$dir")
+      fi
+    fi
+  done < <(marker_target_dirs)
+}
+
+# --- Check 3: Bounded iCloud Desktop/Documents git repo/worktree check ---
+
+icloud_synced_folders=()
+icloud_git_repos=()
+
+is_icloud_synced_folder() {
+  local name="$1"
+  local local_dir="$HOME/$name"
+  local cloud_dir="$HOME/Library/Mobile Documents/com~apple~CloudDocs/$name"
+  [[ -d "$local_dir" ]] || return 1
+
+  if [[ -L "$local_dir" ]]; then
+    local link_target=""
+    link_target="$(readlink "$local_dir" 2>/dev/null || true)"
+    case "$link_target" in
+      *"Mobile Documents/com~apple~CloudDocs"*) return 0 ;;
+    esac
+    local real_local=""
+    real_local="$(real_dir_path "$local_dir")"
+    case "$real_local" in
+      *"Mobile Documents/com~apple~CloudDocs"*) return 0 ;;
+    esac
+  fi
+
+  if [[ -e "$cloud_dir" || -L "$cloud_dir" ]] && [[ "$cloud_dir" -ef "$local_dir" ]]; then
+    return 0
+  fi
+
+  return 1
+}
+
+run_icloud_check() {
+  icloud_synced_folders=()
+  icloud_git_repos=()
+
+  local name local_dir found_path repo_dir count=0
+  for name in Desktop Documents; do
+    if ! is_icloud_synced_folder "$name"; then
+      continue
+    fi
+    local_dir="$HOME/$name"
+    icloud_synced_folders+=("$name")
+    count=0
+    while IFS= read -r found_path; do
+      [[ -n "$found_path" ]] || continue
+      repo_dir="$(dirname "$found_path")"
+      icloud_git_repos+=("$repo_dir")
+      count=$((count + 1))
+      if [[ "$count" -ge 10 ]]; then
+        break
+      fi
+    done < <(
+      # Bounded shallow scan (maxdepth 3); -H follows a symlinked Desktop/Documents
+      # root without following symlinks inside it. Matches both .git directories
+      # (repos) and .git files (worktrees) and prunes heavy/non-repo subtrees.
+      find -H "$local_dir" -maxdepth 3 \
+        \( -name node_modules -o -name .Trash -o -name '*.app' -o -name '*.photoslibrary' \) -prune \
+        -o -name .git -prune -print 2>/dev/null || true
+    )
+  done
+}
+
+# --- Check 4: Spotlight Search Privacy advisory (read-only, no sudo) ---
+
+spotlight_opted_out=0
+spotlight_plist_readable=0
+spotlight_missing=()
+spotlight_clean=()
+
+read_spotlight_plist_exclusions() {
+  local plist="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -B - "$plist" <<'PY' 2>/dev/null
+import plistlib, sys
+with open(sys.argv[1], 'rb') as fh:
+    data = plistlib.load(fh)
+if not isinstance(data, dict):
+    sys.exit(1)
+exclusions = data.get('Exclusions', [])
+if not isinstance(exclusions, list):
+    sys.exit(1)
+for item in exclusions:
+    if isinstance(item, str):
+        print(item)
+PY
+    return $?
+  fi
+  if command -v plutil >/dev/null 2>&1; then
+    plutil -convert xml1 -o - "$plist" 2>/dev/null | awk '
+      /<key>Exclusions<\/key>/ { in_key = 1; next }
+      in_key && /<array>/ { in_arr = 1; in_key = 0; next }
+      in_arr && /<\/array>/ { exit }
+      in_arr && /<string>.*<\/string>/ {
+        line = $0
+        sub(/^.*<string>/, "", line)
+        sub(/<\/string>.*$/, "", line)
+        print line
+      }
+    '
+    return $?
+  fi
+  return 1
+}
+
+spotlight_record_contains() {
+  local wanted_key="$1" rec_file origin rec_root
+  rec_file="$(spotlight_record_file)"
+  [[ -r "$rec_file" && -f "$rec_file" && ! -L "$rec_file" ]] || return 1
+  while IFS=$'\t' read -r origin rec_root; do
+    [[ -n "$origin" && -n "$rec_root" ]] || continue
+    if [[ "$(path_key "$rec_root")" == "$wanted_key" ]]; then
+      return 0
+    fi
+  done <"$rec_file"
+  return 1
+}
+
+run_spotlight_advisory() {
+  spotlight_opted_out=0
+  spotlight_plist_readable=0
+  spotlight_missing=()
+  spotlight_clean=()
+
+  local opt_out
+  opt_out="$(spotlight_opt_out_file)"
+  if [[ -e "$opt_out" || -L "$opt_out" ]]; then
+    spotlight_opted_out=1
+    return 0
+  fi
+
+  local plist live_exclusions="" line
+  plist="$(spotlight_plist_file)"
+  if [[ -r "$plist" && -f "$plist" ]]; then
+    if live_exclusions="$(read_spotlight_plist_exclusions "$plist")"; then
+      spotlight_plist_readable=1
+    fi
+  fi
+
+  local live_keys=""
+  if [[ "$spotlight_plist_readable" -eq 1 ]]; then
+    while IFS= read -r line; do
+      [[ -n "$line" ]] || continue
+      live_keys="${live_keys}|$(path_key "$line")|"
+    done <<<"$live_exclusions"
+  fi
+
+  local root rkey
+  while IFS= read -r root; do
+    [[ -n "$root" ]] || continue
+    rkey="$(path_key "$root")"
+    if [[ "$spotlight_plist_readable" -eq 1 ]]; then
+      case "$live_keys" in
+        *"|$rkey|"*) spotlight_clean+=("$root") ;;
+        *) spotlight_missing+=("$root") ;;
+      esac
+    else
+      if spotlight_record_contains "$rkey" || ack_contains "spotlight" "$rkey"; then
+        spotlight_clean+=("$root")
+      else
+        spotlight_missing+=("$root")
+      fi
+    fi
+  done < <(spotlight_visible_roots)
+}
+
+# --- App discovery helpers (shared by Developer Tools and Siri advisories) ---
+
+read_bundle_id() {
+  local app_path="$1" fallback="$2" plist="$1/Contents/Info.plist" bid=""
+  if [[ -r "$plist" && -f "$plist" ]]; then
+    if command -v plutil >/dev/null 2>&1; then
+      bid="$(plutil -extract CFBundleIdentifier raw "$plist" 2>/dev/null || true)"
+    fi
+    if [[ -z "$bid" ]] && command -v python3 >/dev/null 2>&1; then
+      bid="$(
+        python3 -B - "$plist" <<'PY' 2>/dev/null || true
+import plistlib, sys
+with open(sys.argv[1], 'rb') as fh:
+    data = plistlib.load(fh)
+if isinstance(data, dict) and isinstance(data.get('CFBundleIdentifier'), str):
+    print(data['CFBundleIdentifier'])
+PY
+      )"
+    fi
+    if [[ -z "$bid" ]]; then
+      bid="$(awk '
+        /<key>CFBundleIdentifier<\/key>/ { want = 1; next }
+        want && /<string>.*<\/string>/ {
+          line = $0
+          sub(/^.*<string>/, "", line)
+          sub(/<\/string>.*$/, "", line)
+          print line
+          exit
+        }
+      ' "$plist" 2>/dev/null || true)"
+    fi
+  fi
+  printf '%s\n' "${bid:-$fallback}"
+}
+
+# Emits "<display_name>\t<bundle_id>\t<app_path>" deduplicated by bundle_id.
+discover_apps_for_role() {
+  local role="$1"
+  local dirs_spec dir seen_ids=""
+  dirs_spec="$(app_dirs_spec)"
+
+  local app_specs=()
+  case "$role" in
+    devtools)
+      app_specs=(
+        "T3 Code|T3 Code*.app|com.t3tools.t3code"
+        "Ghostty|Ghostty.app|com.mitchellh.ghostty"
+        "Antigravity|Antigravity.app|com.google.antigravity"
+        "Terminal|Terminal.app|com.apple.Terminal"
+        "iTerm|iTerm.app|com.googlecode.iterm2"
+        "Zed|Zed.app|dev.zed.Zed"
+        "Zed Preview|Zed Preview.app|dev.zed.Zed-Preview"
+        "Cursor|Cursor.app|com.todesktop.230313mzl4w4u92"
+      )
+      ;;
+    siri)
+      app_specs=(
+        "T3 Code|T3 Code*.app|com.t3tools.t3code"
+        "Antigravity|Antigravity.app|com.google.antigravity"
+        "Ghostty|Ghostty.app|com.mitchellh.ghostty"
+        "Terminal|Terminal.app|com.apple.Terminal"
+        "iTerm|iTerm.app|com.googlecode.iterm2"
+        "Rex|Rex.app|com.superlogical.rex"
+        "WezTerm|WezTerm.app|com.github.wez.wezterm"
+        "Alacritty|Alacritty.app|org.alacritty"
+        "Kitty|kitty.app|net.kovidgoyal.kitty"
+        "Obsidian|Obsidian.app|md.obsidian"
+      )
+      ;;
+  esac
+
+  local spec display pattern fallback remaining dir app_match bid bid_key
+  for spec in "${app_specs[@]}"; do
+    display="${spec%%|*}"
+    pattern="${spec#*|}"
+    fallback="${pattern#*|}"
+    pattern="${pattern%%|*}"
+
+    remaining="$dirs_spec"
+    while [[ -n "$remaining" ]]; do
+      case "$remaining" in
+        *:*)
+          dir="${remaining%%:*}"
+          remaining="${remaining#*:}"
+          ;;
+        *)
+          dir="$remaining"
+          remaining=""
+          ;;
+      esac
+      [[ -n "$dir" && -d "$dir" ]] || continue
+      while IFS= read -r app_match; do
+        [[ -n "$app_match" && -d "$app_match" ]] || continue
+        bid="$(read_bundle_id "$app_match" "$fallback")"
+        bid_key="$(lowercase "$bid")"
+        case "$seen_ids" in
+          *"|$bid_key|"*) continue ;;
+        esac
+        seen_ids="${seen_ids}|${bid_key}|"
+        printf '%s\t%s\t%s\n' "$display" "$bid" "$app_match"
+      done < <(find "$dir" -maxdepth 1 -mindepth 1 -name "$pattern" 2>/dev/null | LC_ALL=C sort)
+    done
+  done
+}
+
+# --- Check 5: Privacy & Security > Developer Tools (kTCCServiceDeveloperTool) ---
+
+devtools_tcc_readable=0
+devtools_granted=()
+devtools_acked=()
+devtools_flagged=()
+
+read_tcc_devtools_granted() {
+  local db="$1" out="" err=""
+  command -v sqlite3 >/dev/null 2>&1 || return 1
+  [[ -r "$db" && -f "$db" ]] || return 1
+  if out="$(sqlite3 -readonly "$db" "SELECT client FROM access WHERE service='kTCCServiceDeveloperTool' AND auth_value=2;" 2>/dev/null)"; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  err="$(sqlite3 -readonly "$db" "SELECT client FROM access WHERE service='kTCCServiceDeveloperTool' AND auth_value=2;" 2>&1 || true)"
+  case "$err" in
+    *"no such column: auth_value"*)
+      if out="$(sqlite3 -readonly "$db" "SELECT client FROM access WHERE service='kTCCServiceDeveloperTool' AND allowed=1;" 2>/dev/null)"; then
+        printf '%s\n' "$out"
+        return 0
+      fi
+      ;;
+  esac
+  return 1
+}
+
+run_devtools_advisory() {
+  devtools_tcc_readable=0
+  devtools_granted=()
+  devtools_acked=()
+  devtools_flagged=()
+
+  local db granted_raw="" granted_keys="" client
+  db="$(tcc_db_file)"
+  if granted_raw="$(read_tcc_devtools_granted "$db")"; then
+    devtools_tcc_readable=1
+    while IFS= read -r client; do
+      [[ -n "$client" ]] || continue
+      granted_keys="${granted_keys}|$(lowercase "$client")|"
+    done <<<"$granted_raw"
+  fi
+
+  local display bid app_path bid_key
+  while IFS=$'\t' read -r display bid app_path; do
+    [[ -n "$display" && -n "$bid" ]] || continue
+    bid_key="$(lowercase "$bid")"
+    if [[ "$devtools_tcc_readable" -eq 1 ]]; then
+      case "$granted_keys" in
+        *"|$bid_key|"*)
+          devtools_granted+=("$display|$bid")
+          continue
+          ;;
+      esac
+    fi
+    if ack_contains "devtools" "$bid"; then
+      devtools_acked+=("$display|$bid")
+    else
+      devtools_flagged+=("$display|$bid|$app_path")
+    fi
+  done < <(discover_apps_for_role devtools)
+}
+
+# --- Check 6: Apple Intelligence & Siri (com.apple.suggestions) ---
+
+siri_disabled=0
+siri_unavailable=0
+siri_muted=()
+siri_flagged=()
+
+parse_defaults_array() {
+  awk '
+    /^[[:space:]]*\([[:space:]]*$/ { next }
+    /^[[:space:]]*\)[[:space:]]*$/ { next }
+    {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]*$/, "", line)
+      sub(/,$/, "", line)
+      sub(/^"/, "", line)
+      sub(/"$/, "", line)
+      if (length(line) > 0 && line != "(" && line != ")") {
+        print line
+      }
+    }
+  '
+}
+
+siri_or_apple_intelligence_enabled() {
+  local assistant="" optin=""
+  assistant="$(defaults read com.apple.assistant.support "Assistant Enabled" 2>/dev/null || true)"
+  case "$(lowercase "$(printf '%s' "$assistant" | tr -d '[:space:]')")" in
+    1 | true | yes) return 0 ;;
+  esac
+
+  optin="$(defaults read com.apple.CloudSubscriptionFeatures.optIn 2>/dev/null || true)"
+  if [[ -n "$optin" ]]; then
+    if printf '%s\n' "$optin" | grep -qiE '(^[[:space:]]*(1|true|yes)[[:space:]]*$)|(=[[:space:]]*(1|true|yes)[[:space:]]*;?[[:space:]]*$)'; then
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
+run_siri_advisory() {
+  siri_disabled=0
+  siri_unavailable=0
+  siri_muted=()
+  siri_flagged=()
+
+  if ! command -v defaults >/dev/null 2>&1; then
+    siri_unavailable=1
+    return 0
+  fi
+
+  if ! siri_or_apple_intelligence_enabled; then
+    siri_disabled=1
+    return 0
+  fi
+
+  local learn_raw="" show_raw="" muted_keys="" item
+  learn_raw="$(defaults read com.apple.suggestions SiriCanLearnFromAppBlacklist 2>/dev/null || true)"
+  show_raw="$(defaults read com.apple.suggestions AppCanShowSiriSuggestionsBlacklist 2>/dev/null || true)"
+
+  while IFS= read -r item; do
+    [[ -n "$item" ]] || continue
+    muted_keys="${muted_keys}|$(lowercase "$item")|"
+  done < <(
+    {
+      printf '%s\n' "$learn_raw"
+      printf '%s\n' "$show_raw"
+    } | parse_defaults_array
+  )
+
+  local display bid app_path bid_key
+  while IFS=$'\t' read -r display bid app_path; do
+    [[ -n "$display" && -n "$bid" ]] || continue
+    bid_key="$(lowercase "$bid")"
+    case "$muted_keys" in
+      *"|$bid_key|"*)
+        siri_muted+=("$display|$bid")
+        continue
+        ;;
+    esac
+    if ack_contains "siri" "$bid"; then
+      siri_muted+=("$display|$bid")
+    else
+      siri_flagged+=("$display|$bid|$app_path")
+    fi
+  done < <(discover_apps_for_role siri)
+}
+
+# --- Output formatters ---
+
+print_advisories() {
+  local has_any=0
+  local item display bid
+
+  if [[ "${#tm_included[@]}" -gt 0 || "${#tm_unknown[@]}" -gt 0 ]]; then
+    has_any=1
+    echo
+    echo "Developer & AI exclusions (Time Machine)"
+    if [[ "${#tm_included[@]}" -gt 0 ]]; then
+      for item in "${tm_included[@]}"; do
+        printf '  not excluded  %s\n' "$(display_path "$item")"
+      done
+      echo "  Fix (no sudo): groundwork-dev-exclusions apply"
+    fi
+    if [[ "${#tm_unknown[@]}" -gt 0 ]]; then
+      for item in "${tm_unknown[@]}"; do
+        printf '  check failed  %s\n' "$item"
+      done
+    fi
+  fi
+
+  if [[ "${#marker_missing[@]}" -gt 0 || "${#marker_nonregular[@]}" -gt 0 ]]; then
+    has_any=1
+    echo
+    echo "Developer & AI exclusions (.metadata_never_index)"
+    if [[ "${#marker_missing[@]}" -gt 0 ]]; then
+      for item in "${marker_missing[@]}"; do
+        printf '  missing marker  %s/.metadata_never_index\n' "$(display_path "$item")"
+      done
+      echo "  Fix (no sudo): groundwork-dev-exclusions apply"
+    fi
+    if [[ "${#marker_nonregular[@]}" -gt 0 ]]; then
+      for item in "${marker_nonregular[@]}"; do
+        printf '  skipped non-regular path  %s\n' "$(display_path "$item")"
+      done
+    fi
+  fi
+
+  if [[ "${#icloud_git_repos[@]}" -gt 0 ]]; then
+    has_any=1
+    echo
+    echo "iCloud Desktop/Documents git warning"
+    echo "  Git repositories or worktrees inside iCloud-synced Desktop/Documents cause sync churn and risk repository corruption:"
+    for item in "${icloud_git_repos[@]}"; do
+      printf '    %s\n' "$(display_path "$item")"
+    done
+    echo "  Move them under ~/code or ~/worktrees."
+  fi
+
+  if [[ "${#spotlight_missing[@]}" -gt 0 ]]; then
+    has_any=1
+    echo
+    echo "Spotlight Search Privacy advisory (mds_stores)"
+    echo "  High-churn visible dev/worktree roots not confirmed excluded from Spotlight:"
+    for item in "${spotlight_missing[@]}"; do
+      printf '    %s\n' "$(display_path "$item")"
+      printf '      open -R %s\n' "$(shell_quote "$item")"
+    done
+    echo '  Open Settings: open "x-apple.systempreferences:com.apple.Spotlight-Settings.extension"'
+    if [[ "$spotlight_plist_readable" -eq 0 ]]; then
+      echo "  After adding in Search Privacy: groundwork-dev-exclusions ack spotlight --all"
+    fi
+  fi
+
+  if [[ "${#devtools_flagged[@]}" -gt 0 ]]; then
+    has_any=1
+    echo
+    echo "Privacy & Security > Developer Tools advisory (kTCCServiceDeveloperTool)"
+    if [[ "$devtools_tcc_readable" -eq 1 ]]; then
+      echo "  Installed dev/terminal/agent apps not granted Developer Tools access:"
+    else
+      echo "  TCC.db is not readable without Full Disk Access; newly installed or unacknowledged dev apps:"
+    fi
+    for item in "${devtools_flagged[@]}"; do
+      display="${item%%|*}"
+      bid="${item#*|}"
+      bid="${bid%%|*}"
+      printf '    %s (%s)\n' "$display" "$bid"
+    done
+    echo '  Open Settings: open "x-apple.systempreferences:com.apple.preference.security?Privacy_DevTools"'
+    echo "  Once granted (or intentionally skipped): groundwork-dev-exclusions ack devtools --all"
+  fi
+
+  if [[ "${#siri_flagged[@]}" -gt 0 ]]; then
+    has_any=1
+    echo
+    echo "Apple Intelligence & Siri advisory (suggestd / corespotlightd)"
+    echo "  Installed terminals, AI coding hosts, or Obsidian without Siri/Apple Intelligence learning muted:"
+    for item in "${siri_flagged[@]}"; do
+      display="${item%%|*}"
+      bid="${item#*|}"
+      bid="${bid%%|*}"
+      printf '    %s (%s)\n' "$display" "$bid"
+    done
+    echo '  Turn off "Learn from this App" for each app: open "x-apple.systempreferences:com.apple.Siri-Settings.extension"'
+  fi
+
+  if [[ "$has_any" -eq 0 && "$quiet" -eq 0 ]]; then
+    echo "Developer & AI exclusions: clean."
+  fi
+}
+
+print_status() {
+  local item display bid
+
+  # Time Machine
+  if [[ "$tm_unavailable" -eq 1 ]]; then
+    echo "note  Time Machine: tmutil is not available on PATH."
+  else
+    if [[ "${#tm_excluded[@]}" -gt 0 ]]; then
+      local joined=""
+      for item in "${tm_excluded[@]}"; do
+        joined="${joined:+${joined}, }$(display_path "$item")"
+      done
+      echo "ok    Time Machine (user-space excluded): $joined"
+    elif [[ "${#tm_included[@]}" -eq 0 && "${#tm_unknown[@]}" -eq 0 ]]; then
+      echo "ok    Time Machine: no managed dev/AI exclusion roots exist on disk yet."
+    fi
+    if [[ "${#tm_included[@]}" -gt 0 ]]; then
+      for item in "${tm_included[@]}"; do
+        echo "warn  Time Machine still includes $(display_path "$item") (run: groundwork-dev-exclusions apply)"
+      done
+    fi
+    if [[ "${#tm_unknown[@]}" -gt 0 ]]; then
+      for item in "${tm_unknown[@]}"; do
+        echo "warn  Time Machine status unknown for $item"
+      done
+    fi
+  fi
+
+  # .metadata_never_index markers
+  if [[ "${#marker_present[@]}" -gt 0 ]]; then
+    local joined=""
+    for item in "${marker_present[@]}"; do
+      joined="${joined:+${joined}, }$(display_path "$item")"
+    done
+    echo "ok    .metadata_never_index present: $joined"
+  elif [[ "${#marker_missing[@]}" -eq 0 && "${#marker_nonregular[@]}" -eq 0 ]]; then
+    echo "ok    .metadata_never_index: no managed dev/AI roots exist on disk yet."
+  fi
+  if [[ "${#marker_missing[@]}" -gt 0 ]]; then
+    for item in "${marker_missing[@]}"; do
+      echo "warn  missing $(display_path "$item")/.metadata_never_index (run: groundwork-dev-exclusions apply)"
+    done
+  fi
+  if [[ "${#marker_nonregular[@]}" -gt 0 ]]; then
+    for item in "${marker_nonregular[@]}"; do
+      echo "warn  non-regular path at $(display_path "$item"); left untouched"
+    done
+  fi
+
+  # iCloud Desktop/Documents
+  if [[ "${#icloud_synced_folders[@]}" -eq 0 ]]; then
+    echo "ok    iCloud Desktop/Documents: not synced here."
+  elif [[ "${#icloud_git_repos[@]}" -eq 0 ]]; then
+    echo "ok    iCloud Desktop/Documents: no git repositories or worktrees found (shallow check)."
+  else
+    for item in "${icloud_git_repos[@]}"; do
+      echo "warn  git repo/worktree inside iCloud-synced folder: $(display_path "$item") (move under ~/code or ~/worktrees)"
+    done
+  fi
+
+  # Spotlight Search Privacy
+  if [[ "$spotlight_opted_out" -eq 1 ]]; then
+    echo "note  Spotlight Search Privacy: opted out via groundwork-spotlight undo --yes."
+  elif [[ "${#spotlight_missing[@]}" -eq 0 ]]; then
+    echo "ok    Spotlight Search Privacy: visible dev/worktree roots are excluded or acknowledged (hidden dot-folders skipped by default per #145)."
+  else
+    for item in "${spotlight_missing[@]}"; do
+      echo "warn  Spotlight Search Privacy missing $(display_path "$item"): open -R $(shell_quote "$item")"
+    done
+    echo 'note  Spotlight Settings: open "x-apple.systempreferences:com.apple.Spotlight-Settings.extension"'
+    if [[ "$spotlight_plist_readable" -eq 0 ]]; then
+      echo "note  After adding in Search Privacy: groundwork-dev-exclusions ack spotlight --all"
+    fi
+  fi
+
+  # Developer Tools (TCC)
+  if [[ "${#devtools_flagged[@]}" -eq 0 ]]; then
+    if [[ "${#devtools_granted[@]}" -eq 0 && "${#devtools_acked[@]}" -eq 0 ]]; then
+      echo "ok    Developer Tools: no monitored dev/terminal/agent apps found in standard app folders."
+    elif [[ "$devtools_tcc_readable" -eq 1 ]]; then
+      echo "ok    Developer Tools (TCC): every installed monitored app is granted or acknowledged."
+    else
+      echo "ok    Developer Tools: every installed monitored app is locally acknowledged (TCC.db unreadable without Full Disk Access)."
+    fi
+  else
+    if [[ "$devtools_tcc_readable" -eq 0 ]]; then
+      echo "note  TCC.db is unreadable without Full Disk Access; surfacing unacknowledged dev apps."
+    fi
+    for item in "${devtools_flagged[@]}"; do
+      display="${item%%|*}"
+      bid="${item#*|}"
+      bid="${bid%%|*}"
+      echo "warn  Developer Tools unverified/ungranted: $display ($bid)"
+    done
+    echo 'note  Developer Tools Settings: open "x-apple.systempreferences:com.apple.preference.security?Privacy_DevTools"'
+    echo "note  Acknowledge once granted: groundwork-dev-exclusions ack devtools --all"
+  fi
+
+  # Apple Intelligence & Siri
+  if [[ "$siri_unavailable" -eq 1 ]]; then
+    echo "note  Apple Intelligence & Siri: defaults command not available on PATH."
+  elif [[ "$siri_disabled" -eq 1 ]]; then
+    echo "ok    Apple Intelligence & Siri appear off; per-app learning check skipped."
+  elif [[ "${#siri_flagged[@]}" -eq 0 ]]; then
+    echo "ok    Apple Intelligence & Siri: every installed monitored terminal, AI host, and Obsidian has learning muted."
+  else
+    for item in "${siri_flagged[@]}"; do
+      display="${item%%|*}"
+      bid="${item#*|}"
+      bid="${bid%%|*}"
+      echo "warn  Apple Intelligence & Siri learning not muted: $display ($bid)"
+    done
+    echo 'note  Siri Settings: open "x-apple.systempreferences:com.apple.Siri-Settings.extension"'
+  fi
+}
+
+# --- Ack actions ---
+
+resolve_app_target_bundle_id() {
+  local role="$1" target="$2" target_lc
+  target_lc="$(lowercase "$target")"
+  local display bid app_path
+  while IFS=$'\t' read -r display bid app_path; do
+    [[ -n "$display" && -n "$bid" ]] || continue
+    if [[ "$(lowercase "$bid")" == "$target_lc" || "$(lowercase "$display")" == "$target_lc" ]]; then
+      printf '%s\n' "$bid"
+      return 0
+    fi
+  done < <(discover_apps_for_role "$role")
+
+  # Accept an explicit bundle-id-shaped string (contains a dot and no spaces).
+  if [[ "$target" == *.* && "$target" != *" "* && "$target" != *$'\t'* ]]; then
+    printf '%s\n' "$target"
+    return 0
+  fi
+  return 1
+}
+
+run_ack() {
+  local count=0 item bid root target resolved
+
+  if [[ "$ack_category" == "all" ]]; then
+    run_spotlight_advisory
+    run_devtools_advisory
+    run_siri_advisory
+    if [[ "${#spotlight_missing[@]}" -gt 0 ]]; then
+      for root in "${spotlight_missing[@]}"; do
+        ack_add_entry "spotlight" "$(path_key "$root")"
+        count=$((count + 1))
+      done
+    fi
+    if [[ "${#devtools_flagged[@]}" -gt 0 ]]; then
+      for item in "${devtools_flagged[@]}"; do
+        bid="${item#*|}"
+        bid="${bid%%|*}"
+        ack_add_entry "devtools" "$bid"
+        count=$((count + 1))
+      done
+    fi
+    if [[ "${#siri_flagged[@]}" -gt 0 ]]; then
+      for item in "${siri_flagged[@]}"; do
+        bid="${item#*|}"
+        bid="${bid%%|*}"
+        ack_add_entry "siri" "$bid"
+        count=$((count + 1))
+      done
+    fi
+    if [[ "$count" -eq 0 ]]; then
+      echo "Groundwork: nothing pending to acknowledge."
+    else
+      echo "Groundwork: acknowledged $count item(s) in $(display_path "$(ack_file)")."
+    fi
+    return 0
+  fi
+
+  case "$ack_category" in
+    devtools)
+      if [[ "$ack_all" -eq 1 ]]; then
+        run_devtools_advisory
+        if [[ "${#devtools_flagged[@]}" -gt 0 ]]; then
+          for item in "${devtools_flagged[@]}"; do
+            bid="${item#*|}"
+            bid="${bid%%|*}"
+            ack_add_entry "devtools" "$bid"
+            count=$((count + 1))
+          done
+        fi
+      else
+        local resolved_list=()
+        for target in "${ack_targets[@]}"; do
+          if ! resolved="$(resolve_app_target_bundle_id devtools "$target")"; then
+            echo "groundwork-dev-exclusions: unknown Developer Tools app or bundle ID: $target" >&2
+            return 64
+          fi
+          resolved_list+=("$resolved")
+        done
+        for resolved in "${resolved_list[@]}"; do
+          ack_add_entry "devtools" "$resolved"
+          count=$((count + 1))
+        done
+      fi
+      ;;
+    spotlight)
+      if [[ "$ack_all" -eq 1 ]]; then
+        run_spotlight_advisory
+        if [[ "${#spotlight_missing[@]}" -gt 0 ]]; then
+          for root in "${spotlight_missing[@]}"; do
+            ack_add_entry "spotlight" "$(path_key "$root")"
+            count=$((count + 1))
+          done
+        fi
+      else
+        for target in "${ack_targets[@]}"; do
+          resolved="$(expand_tilde "$target")"
+          if [[ -d "$resolved" ]]; then
+            resolved="$(real_dir_path "$resolved")"
+          fi
+          ack_add_entry "spotlight" "$(path_key "$resolved")"
+          count=$((count + 1))
+        done
+      fi
+      ;;
+    siri)
+      if [[ "$ack_all" -eq 1 ]]; then
+        run_siri_advisory
+        if [[ "${#siri_flagged[@]}" -gt 0 ]]; then
+          for item in "${siri_flagged[@]}"; do
+            bid="${item#*|}"
+            bid="${bid%%|*}"
+            ack_add_entry "siri" "$bid"
+            count=$((count + 1))
+          done
+        fi
+      else
+        local resolved_list=()
+        for target in "${ack_targets[@]}"; do
+          if ! resolved="$(resolve_app_target_bundle_id siri "$target")"; then
+            echo "groundwork-dev-exclusions: unknown Siri app or bundle ID: $target" >&2
+            return 64
+          fi
+          resolved_list+=("$resolved")
+        done
+        for resolved in "${resolved_list[@]}"; do
+          ack_add_entry "siri" "$resolved"
+          count=$((count + 1))
+        done
+      fi
+      ;;
+  esac
+
+  if [[ "$count" -eq 0 ]]; then
+    echo "Groundwork: nothing pending to acknowledge for $ack_category."
+  else
+    echo "Groundwork: acknowledged $count $ack_category item(s) in $(display_path "$(ack_file)")."
+  fi
+}
+
+run_reset_ack() {
+  local file
+  file="$(ack_file)"
+  if [[ "$confirmed" -eq 0 ]]; then
+    if [[ -f "$file" && ! -L "$file" ]]; then
+      echo "Preview: groundwork-dev-exclusions reset-ack --yes would remove:"
+      echo "  $(display_path "$file")"
+      echo "Run it again with --yes to clear saved acknowledgments."
+    else
+      echo "Preview: no saved acknowledgments exist at $(display_path "$file")."
+    fi
+    return 0
+  fi
+  if [[ -L "$file" || (-e "$file" && ! -f "$file") ]]; then
+    echo "groundwork-dev-exclusions: refusing to remove non-regular file: $file" >&2
+    return 1
+  fi
+  if [[ -f "$file" ]]; then
+    rm -f -- "$file"
+    echo "Groundwork: cleared saved acknowledgments ($(display_path "$file"))."
+  else
+    echo "Groundwork: no saved acknowledgments to clear."
+  fi
+}
+
+# --- Dispatch ---
+
+case "$action" in
+  status)
+    run_timemachine_check 0
+    run_marker_check 0
+    run_icloud_check
+    run_spotlight_advisory
+    run_devtools_advisory
+    run_siri_advisory
+    print_status
+    ;;
+  check)
+    run_timemachine_check 0
+    run_marker_check 0
+    run_icloud_check
+    run_spotlight_advisory
+    run_devtools_advisory
+    run_siri_advisory
+    print_advisories
+    ;;
+  apply)
+    run_timemachine_check 1
+    run_marker_check 1
+    if [[ "${#tm_applied[@]}" -gt 0 ]]; then
+      joined=""
+      for d in "${tm_applied[@]}"; do
+        joined="${joined:+${joined}, }$(display_path "$d")"
+      done
+      echo "Groundwork: excluded from Time Machine (user-space): $joined"
+    fi
+    if [[ "${#marker_created[@]}" -gt 0 ]]; then
+      joined=""
+      for d in "${marker_created[@]}"; do
+        joined="${joined:+${joined}, }$(display_path "$d")"
+      done
+      echo "Groundwork: created .metadata_never_index in: $joined"
+    fi
+    if [[ "$no_advisories" -eq 0 ]]; then
+      run_icloud_check
+      run_spotlight_advisory
+      run_devtools_advisory
+      run_siri_advisory
+      print_advisories
+    fi
+    ;;
+  ack)
+    run_ack
+    ;;
+  reset-ack)
+    run_reset_ack
+    ;;
+esac
