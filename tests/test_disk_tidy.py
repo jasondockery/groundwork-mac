@@ -321,6 +321,74 @@ class MacStepsTest(Fixture):
         self.assertIn("Xcode's simctl is not installed", result.stdout)
         self.assertEqual([c for c in self.commands() if "simctl delete" in c], [])
 
+    def test_xcode_first_launch_skips_both_simulator_steps_immediately(self):
+        self.tool("xcodebuild", (
+            '#!/bin/bash\n'
+            'printf "xcodebuild %s\\n" "$*" >>"$FAKE_LOG"\n'
+            'exit 69\n'
+        ))
+        result = self.run_core()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = "Xcode needs first-launch setup: sudo xcodebuild -runFirstLaunch"
+        self.assertEqual(result.stdout.count(expected), 2, result.stdout)
+        commands = self.commands()
+        self.assertEqual(
+            [c for c in commands if c.startswith("xcodebuild")],
+            ["xcodebuild -checkFirstLaunchStatus"],
+        )
+        self.assertFalse([c for c in commands if "simctl list" in c or "simctl runtime" in c])
+        self.assertFalse([c for c in commands if "simctl delete" in c])
+
+    def test_xcode_first_launch_passing_runs_simulator_steps(self):
+        self.tool("xcodebuild", (
+            '#!/bin/bash\n'
+            'printf "xcodebuild %s\\n" "$*" >>"$FAKE_LOG"\n'
+            'exit 0\n'
+        ))
+        result = self.run_core("--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Would run: xcrun simctl delete unavailable", result.stdout)
+        self.assertIn("1 older runtime(s), 1.0 GiB: iOS 18.9.", result.stdout)
+        self.assertEqual(
+            [c for c in self.commands() if c.startswith("xcodebuild")],
+            ["xcodebuild -checkFirstLaunchStatus"],
+        )
+
+    def test_simctl_failure_memoizes_and_skips_second_simulator_step(self):
+        self.tool("xcrun", r"""#!/bin/bash
+printf 'xcrun %s\n' "$*" >>"$FAKE_LOG"
+case "$*" in
+  "--find simctl") echo /fake/simctl ;;
+  "simctl list --json devices") exit 1 ;;
+  *) echo "unexpected: $*" >&2; exit 99 ;;
+esac
+""")
+        result = self.run_core()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("simctl could not list its devices", result.stdout)
+        self.assertIn("simctl failed earlier in this run", result.stdout)
+        commands = self.commands()
+        self.assertIn("xcrun simctl list --json devices", commands)
+        self.assertNotIn("xcrun simctl runtime list --json", commands)
+
+    def test_simctl_timeout_memoizes_and_skips_second_simulator_step(self):
+        self.env["GROUNDWORK_DISK_OBSERVE_DEADLINE_SECONDS"] = "1"
+        self.tool("xcrun", r"""#!/bin/bash
+printf 'xcrun %s\n' "$*" >>"$FAKE_LOG"
+case "$*" in
+  "--find simctl") echo /fake/simctl ;;
+  "simctl list --json devices") sleep 10 ;;
+  *) echo "unexpected: $*" >&2; exit 99 ;;
+esac
+""")
+        result = self.run_core()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("simctl timed out listing its devices", result.stdout)
+        self.assertIn("simctl timed out earlier in this run", result.stdout)
+        commands = self.commands()
+        self.assertIn("xcrun simctl list --json devices", commands)
+        self.assertNotIn("xcrun simctl runtime list --json", commands)
+
     def test_a_test_run_stands_the_simulator_steps_down(self):
         (self.state / "lanes").write_text("  20 pnpm test\n")
         result = self.run_core()

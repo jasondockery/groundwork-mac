@@ -564,13 +564,33 @@ class BraveBrowserTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(CHROME_NOTICE, result.stdout)
         self.assertNotIn("uninstall", self.log("brew"))
+        doctor = self.run_brave("--doctor", env=environment)
+        self.assertEqual(doctor.returncode, 0, doctor.stderr)
+        self.assertIn("brew uninstall --cask google-chrome", doctor.stdout)
+        self.assertNotIn("uninstall", self.log("brew"))
+
         app = self.apps / "Google Chrome.app"
         app.mkdir()
         environment = self.env(INSTALLED_CASKS="", GROUNDWORK_BRAVE_NONINTERACTIVE="1")
         app_only = self.run_brave("--notice", env=environment)
-        self.assertIn(CHROME_NOTICE, app_only.stdout)
+        self.assertIn(f"remove {app} by hand", app_only.stdout)
+        self.assertNotIn("brew uninstall --cask google-chrome", app_only.stdout)
         self.assertNotIn("uninstall", self.log("brew"))
+        app_doctor = self.run_brave("--doctor", env=environment)
+        self.assertEqual(app_doctor.returncode, 0, app_doctor.stderr)
+        self.assertIn(f"remove {app} by hand", app_doctor.stdout)
+        self.assertNotIn("brew uninstall --cask google-chrome", app_doctor.stdout)
         app.rmdir()
+
+        user_apps = self.home / "Applications"
+        user_apps.mkdir()
+        user_chrome = user_apps / "Google Chrome.app"
+        user_chrome.mkdir()
+        user_chrome_notice = self.run_brave("--notice", env=environment)
+        self.assertIn("remove ~/Applications/Google Chrome.app by hand", user_chrome_notice.stdout)
+        self.assertNotIn("brew uninstall --cask google-chrome", user_chrome_notice.stdout)
+        user_chrome.rmdir()
+
         beta = self.env(
             INSTALLED_CASKS="google-chrome@beta",
             GROUNDWORK_BRAVE_NONINTERACTIVE="1",
@@ -584,15 +604,33 @@ class BraveBrowserTests(unittest.TestCase):
         self.assertEqual(beta_apply.returncode, 0, beta_apply.stderr)
         self.assertIn(CHROME_BETA_NOTICE, beta_apply.stdout)
         self.assertNotIn("uninstall", self.log("brew"))
-        (self.apps / "Google Chrome Beta.app").mkdir()
+        beta_cask_doctor = self.run_brave("--doctor", env=beta)
+        self.assertEqual(beta_cask_doctor.returncode, 0, beta_cask_doctor.stderr)
+        self.assertIn(CHROME_BETA_NOTICE, beta_cask_doctor.stdout)
+
+        beta_bundle = self.apps / "Google Chrome Beta.app"
+        beta_bundle.mkdir()
         beta_app = self.env(INSTALLED_CASKS="", GROUNDWORK_BRAVE_NONINTERACTIVE="1")
         beta_app_notice = self.run_brave("--notice", env=beta_app)
-        self.assertIn(CHROME_BETA_NOTICE, beta_app_notice.stdout)
+        self.assertIn(f"Remove {beta_bundle} by hand", beta_app_notice.stdout)
+        self.assertNotIn("brew uninstall --cask google-chrome@beta", beta_app_notice.stdout)
         self.assertNotIn(CHROME_NOTICE, beta_app_notice.stdout)
         doctor = self.run_brave("--doctor", env=beta_app)
         self.assertEqual(doctor.returncode, 0, doctor.stderr)
-        self.assertIn(CHROME_BETA_NOTICE, doctor.stdout)
+        self.assertIn(f"Remove {beta_bundle} by hand", doctor.stdout)
+        self.assertNotIn("brew uninstall --cask google-chrome@beta", doctor.stdout)
         self.assertNotIn("uninstall", self.log("brew"))
+        beta_bundle.rmdir()
+
+        user_beta = user_apps / "Google Chrome Beta.app"
+        user_beta.mkdir()
+        user_beta_notice = self.run_brave("--notice", env=beta_app)
+        self.assertIn("Remove ~/Applications/Google Chrome Beta.app by hand", user_beta_notice.stdout)
+        self.assertNotIn("brew uninstall --cask google-chrome@beta", user_beta_notice.stdout)
+        user_beta_doctor = self.run_brave("--doctor", env=beta_app)
+        self.assertIn("Remove ~/Applications/Google Chrome Beta.app by hand", user_beta_doctor.stdout)
+        self.assertNotIn("brew uninstall --cask google-chrome@beta", user_beta_doctor.stdout)
+        user_beta.rmdir()
 
     def test_adoption_respects_yes_no_and_noninteractive(self):
         (self.apps / "Brave Browser.app").mkdir()

@@ -174,7 +174,7 @@
       </div>
       <div class="callout note">
         <span class="label">Chrome is no longer managed</span>
-        <p>Groundwork does not install Chrome, write its settings, or uninstall it. If Chrome or Chrome Beta is already on the Mac, the app and its data stay until you remove them. Import into Brave with <code>brave://settings/importData</code>, then remove the Homebrew cask by hand with <code>brew uninstall --cask google-chrome</code>. An older Beta cask is the same kind of manual step: <code>brew uninstall --cask google-chrome@beta</code>. That removes the app cask and leaves unrelated personal files alone. Add <code>--zap</code> only after you inspect the cask and mean to delete its preferences and caches too. <code>groundwork-doctor --browser</code> notes an installed Chrome cask and does not remove it.</p>
+        <p>Groundwork does not install Chrome, write its settings, or uninstall it. If Chrome or Chrome Beta is already on the Mac, the app and its data stay until you remove them. Import into Brave with <code>brave://settings/importData</code>, then remove the Homebrew cask by hand with <code>brew uninstall --cask google-chrome</code> (or, if it was installed outside Homebrew as an app bundle only, move <code>/Applications/Google Chrome.app</code> or the copy in <code>~/Applications</code> to Trash). An older Beta install is the same kind of manual step: <code>brew uninstall --cask google-chrome@beta</code> when Homebrew owns the cask, or move <code>/Applications/Google Chrome Beta.app</code> (or the copy in <code>~/Applications</code>) to Trash when it is an app bundle only. That removes the app and leaves unrelated personal files alone. Add <code>--zap</code> only after you inspect a cask and mean to delete its preferences and caches too. <code>groundwork-doctor --browser</code> notes an installed Chrome or Chrome Beta and does not remove it.</p>
       </div>
       <div class="callout note">
         <span class="label">Brave Sync is optional</span>
@@ -347,7 +347,7 @@ font-family = JetBrainsMono Nerd Font</code></pre>
         <div class="num">2</div>
         <div class="body">
           <h3>Confirm the managed browser</h3>
-          <p>Run <code>groundwork-doctor --browser</code>. Every desktop Mac posture reports Brave. Groundwork runs <code>defaultbrowser browser</code> once from Safari or an unset default, and macOS asks you to confirm. An older Chrome install stays in place; remove it with <code>brew uninstall --cask google-chrome</code> or <code>brew uninstall --cask google-chrome@beta</code> when you want it gone.</p>
+          <p>Run <code>groundwork-doctor --browser</code>. Every desktop Mac posture reports Brave. Groundwork runs <code>defaultbrowser browser</code> once from Safari or an unset default, and macOS asks you to confirm. An older Chrome install stays in place; remove it with <code>brew uninstall --cask google-chrome</code> or <code>brew uninstall --cask google-chrome@beta</code> if installed via Homebrew, or move the app bundle out of <code>/Applications</code> (or <code>~/Applications</code>) when you want it gone.</p>
         </div>
       </div>
       <div class="drill">
