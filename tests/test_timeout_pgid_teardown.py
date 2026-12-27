@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import pty
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -217,6 +219,207 @@ class TimeoutProcessGroupTeardownTests(unittest.TestCase):
         self.stray_pids.append(grandchild_pid)
         self._assert_pid_gone(grandchild_pid, "groundwork-brave-browser brave_intact")
 
+    def _wait_for_nonempty_file(self, path: Path, timeout: float = 10.0) -> str:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if path.is_file():
+                text = path.read_text(encoding="utf-8").strip()
+                if text:
+                    return text
+            time.sleep(0.05)
+        self.fail(f"timed out waiting for non-empty {path}")
+
+    def test_groundwork_github_ssh_run_bounded_tears_down_group_on_signals_and_restores_traps(self) -> None:
+        source = (REPO / "home/dot_local/bin/executable_groundwork-github-ssh").read_text(encoding="utf-8")
+        fn = _extract_function(source, "run_bounded")
+        self.assertIn('"$@" </dev/null >"$out" 2>&1 &', fn)
+
+        for sig, expected_rc in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+            with self.subTest(signal=sig.name):
+                case_dir = self.root / f"ghssh-{sig.name.lower()}"
+                case_dir.mkdir()
+                grandchild_pid_file = case_dir / "grandchild.pid"
+                trap_state_file = case_dir / "traps.txt"
+                child_script = case_dir / "spawn-grandchild.sh"
+                child_script.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "trap '' TERM\n"
+                    "(trap '' TERM; while :; do sleep 1; done) &\n"
+                    f'printf "%s\\n" "$!" >"{grandchild_pid_file}"\n'
+                    "while :; do sleep 1; done\n",
+                    encoding="utf-8",
+                )
+                child_script.chmod(0o755)
+                driver = case_dir / "driver.sh"
+                driver.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    f"{fn}\n"
+                    'trap "echo caller_int" INT\n'
+                    'trap "echo caller_term" TERM\n'
+                    'before="$(trap -p HUP INT TERM)"\n'
+                    "rc=0\n"
+                    f'run_bounded 30 "{case_dir}/out" "{child_script}" || rc=$?\n'
+                    'after="$(trap -p HUP INT TERM)"\n'
+                    f'printf "rc=%s\\nmatch=%s\\n" "$rc" "$([[ "$before" == "$after" ]] && echo yes || echo no)" >"{trap_state_file}"\n'
+                    'exit "$rc"\n',
+                    encoding="utf-8",
+                )
+                driver.chmod(0o755)
+                proc = subprocess.Popen(
+                    [BASH, str(driver)],
+                    start_new_session=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    grandchild_pid = int(self._wait_for_nonempty_file(grandchild_pid_file))
+                    self.stray_pids.append(grandchild_pid)
+                    os.kill(proc.pid, sig)
+                    stdout, stderr = proc.communicate(timeout=10)
+                except BaseException:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    raise
+                self.assertEqual(proc.returncode, expected_rc, f"stdout={stdout!r} stderr={stderr!r}")
+                self._assert_pid_gone(grandchild_pid, f"groundwork-github-ssh run_bounded ({sig.name})")
+                state = trap_state_file.read_text(encoding="utf-8")
+                self.assertIn(f"rc={expected_rc}", state)
+                self.assertIn("match=yes", state, f"caller traps were not restored: {state!r}")
+
+    def test_brave_intact_tears_down_group_on_signals_and_restores_traps(self) -> None:
+        source = (REPO / "home/dot_local/bin/executable_groundwork-brave-browser").read_text(encoding="utf-8")
+        fn = _extract_function(source, "brave_intact")
+        self.assertIn('codesign --verify --deep --strict "$app" </dev/null >/dev/null 2>&1 &', fn)
+
+        app = self.root / "sig-apps" / "Brave Browser.app" / "Contents"
+        app.mkdir(parents=True)
+        (app / "Info.plist").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+            '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            "<plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key>"
+            "<string>1.0</string></dict></plist>\n",
+            encoding="utf-8",
+        )
+
+        for sig, expected_rc in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+            with self.subTest(signal=sig.name):
+                case_dir = self.root / f"brave-{sig.name.lower()}"
+                case_dir.mkdir()
+                fake_bin = case_dir / "bin"
+                fake_bin.mkdir()
+                grandchild_pid_file = case_dir / "grandchild.pid"
+                trap_state_file = case_dir / "traps.txt"
+                fake_codesign = fake_bin / "codesign"
+                fake_codesign.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "trap '' TERM\n"
+                    "(trap '' TERM; while :; do sleep 1; done) &\n"
+                    f'printf "%s\\n" "$!" >"{grandchild_pid_file}"\n'
+                    "while :; do sleep 1; done\n",
+                    encoding="utf-8",
+                )
+                fake_codesign.chmod(0o755)
+                driver = case_dir / "driver.sh"
+                driver.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    f'applications_dir="{self.root}/sig-apps"\n'
+                    f'export PATH="{fake_bin}:$PATH"\n'
+                    "export GROUNDWORK_BRAVE_CHECK_TIMEOUT=30\n"
+                    f"{fn}\n"
+                    'trap "echo caller_int" INT\n'
+                    'trap "echo caller_term" TERM\n'
+                    'before="$(trap -p HUP INT TERM)"\n'
+                    "rc=0\n"
+                    "brave_intact || rc=$?\n"
+                    'after="$(trap -p HUP INT TERM)"\n'
+                    f'printf "rc=%s\\nmatch=%s\\n" "$rc" "$([[ "$before" == "$after" ]] && echo yes || echo no)" >"{trap_state_file}"\n'
+                    'exit "$rc"\n',
+                    encoding="utf-8",
+                )
+                driver.chmod(0o755)
+                proc = subprocess.Popen(
+                    [BASH, str(driver)],
+                    start_new_session=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    grandchild_pid = int(self._wait_for_nonempty_file(grandchild_pid_file))
+                    self.stray_pids.append(grandchild_pid)
+                    os.kill(proc.pid, sig)
+                    stdout, stderr = proc.communicate(timeout=10)
+                except BaseException:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    raise
+                self.assertEqual(proc.returncode, expected_rc, f"stdout={stdout!r} stderr={stderr!r}")
+                self._assert_pid_gone(grandchild_pid, f"brave_intact ({sig.name})")
+                state = trap_state_file.read_text(encoding="utf-8")
+                self.assertIn(f"rc={expected_rc}", state)
+                self.assertIn("match=yes", state, f"caller traps were not restored: {state!r}")
+
+    def test_groundwork_github_ssh_run_bounded_does_not_sigttin_on_tty(self) -> None:
+        source = (REPO / "home/dot_local/bin/executable_groundwork-github-ssh").read_text(encoding="utf-8")
+        fn = _extract_function(source, "run_bounded")
+        # A child that reads stdin in a background process group under set -m
+        # would stop on SIGTTIN if FD 0 were still the controlling TTY.
+        probe = self.root / "read-stdin.sh"
+        probe.write_text(
+            "#!/usr/bin/env bash\n"
+            "IFS= read -r _ || true\n"
+            "echo READ_DONE\n",
+            encoding="utf-8",
+        )
+        probe.chmod(0o755)
+        driver = self.root / "tty-driver.sh"
+        driver.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            f"{fn}\n"
+            f'run_bounded 5 "{self.root}/tty.out" "{probe}"\n',
+            encoding="utf-8",
+        )
+        driver.chmod(0o755)
+
+        master_fd, slave_fd = pty.openpty()
+        try:
+            proc = subprocess.Popen(
+                [BASH, str(driver)],
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                start_new_session=True,
+                close_fds=True,
+            )
+        finally:
+            os.close(slave_fd)
+        try:
+            deadline = time.monotonic() + 8.0
+            while proc.poll() is None and time.monotonic() < deadline:
+                ready, _, _ = select.select([master_fd], [], [], 0.1)
+                if ready:
+                    try:
+                        os.read(master_fd, 4096)
+                    except OSError:
+                        break
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+                self.fail("run_bounded hung on controlling TTY (likely SIGTTIN without </dev/null)")
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn("READ_DONE", (self.root / "tty.out").read_text(encoding="utf-8"))
+        finally:
+            os.close(master_fd)
+
     def test_shared_runners_freeze_group_before_sigkill(self) -> None:
         checks = [
             (
@@ -261,6 +464,9 @@ class TimeoutProcessGroupTeardownTests(unittest.TestCase):
             self.assertNotEqual(stop_idx, -1, f"{fn_name} missing SIGSTOP")
             self.assertNotEqual(kill_idx, -1, f"{fn_name} missing SIGKILL")
             self.assertLess(stop_idx, kill_idx, f"{fn_name} must send SIGSTOP before SIGKILL")
+            self.assertIn("except (ProcessLookupError, PermissionError):", body)
+        checkout_src = (REPO / "home/dot_local/share/groundwork/lib/checkout-core.sh").read_text(encoding="utf-8")
+        self.assertIn('submodule update --init -- core </dev/null &', checkout_src)
         owner_death = re.search(
             r"^def _terminate_owned_group_after_owner_death\(.*?(?=^def |\Z)",
             deadline_src,

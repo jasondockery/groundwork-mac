@@ -45,6 +45,18 @@ def _extract_function(source: str, name: str) -> str:
     return "".join(collected)
 
 
+def _extract_signal_trap(source: str, sig: str) -> str:
+    """Extract the top-level INT or TERM trap statement verbatim from validate-groundwork."""
+    pattern = re.compile(
+        rf"^trap 'if \[\[ \"\$validation_terminating\" -eq 0 \]\]; then\n.*?^fi' {re.escape(sig)}$",
+        re.MULTILINE | re.DOTALL,
+    )
+    match = pattern.search(source)
+    if not match:
+        raise AssertionError(f"could not locate top-level {sig} trap in {VALIDATOR}")
+    return match.group(0)
+
+
 def _tmux_server_alive(socket: str) -> bool:
     proc = subprocess.run(
         ["tmux", "-L", socket, "list-sessions"],
@@ -127,6 +139,8 @@ class ValidateTmuxCleanupTests(unittest.TestCase):
         clean_fn = _extract_function(self.source, "cleanup_validation_tmux_sockets")
         main_fn = _extract_function(self.source, "run_gc_main_session")
         focus_fn = _extract_function(self.source, "run_gc_focus_session")
+        int_trap = _extract_signal_trap(self.source, "INT")
+        term_trap = _extract_signal_trap(self.source, "TERM")
 
         # Dummy groundwork-configure script that stays alive long enough to interrupt.
         fake_gc = self.root / "fake-gc"
@@ -160,6 +174,8 @@ class ValidateTmuxCleanupTests(unittest.TestCase):
             'work="$2"\n'
             'validation_tmux_sockets_file="$work/tmux-sockets"\n'
             ': >"$validation_tmux_sockets_file"\n'
+            'current_check="gcm-fixture"\n'
+            'fail_reason=""\n'
             'gc_focus="$work/focus"\n'
             'mkdir -p "$gc_focus/bin" "$work/case/home" "$work/case/xdg"\n'
             'gc_focus_real_chezmoi="/usr/bin/true"\n'
@@ -178,16 +194,8 @@ class ValidateTmuxCleanupTests(unittest.TestCase):
             '  exit "$status"\n'
             "}\n"
             "trap 'existing_exit_trap' EXIT\n"
-            'trap \'if [[ "$validation_terminating" -eq 0 ]]; then\n'
-            "  validation_terminating=1\n"
-            '  trap "" INT TERM\n'
-            "  exit 130\n"
-            "fi' INT\n"
-            'trap \'if [[ "$validation_terminating" -eq 0 ]]; then\n'
-            "  validation_terminating=1\n"
-            '  trap "" INT TERM\n'
-            "  exit 143\n"
-            "fi' TERM\n"
+            f"{int_trap}\n"
+            f"{term_trap}\n"
             f"{focus_fn}\n"
             f"{main_fn}\n"
             'sock="$(run_gc_main_session "$work/case")"\n'
@@ -205,6 +213,20 @@ class ValidateTmuxCleanupTests(unittest.TestCase):
         )
         harness.chmod(0o755)
         return harness
+
+    def _start_sentinel_tmux(self, label: str) -> str:
+        sentinel = f"groundwork-sentinel-{label}-{os.getpid()}-{time.monotonic_ns()}"
+        self.created_sockets.append(sentinel)
+        proc = subprocess.run(
+            ["tmux", "-L", sentinel, "-f", "/dev/null", "new-session", "-d", "sleep 60"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"failed to start sentinel tmux: {proc.stderr}")
+        self.assertTrue(_tmux_server_alive(sentinel), "sentinel tmux server never started")
+        return sentinel
 
     def _wait_for_file(self, path: Path, timeout: float = 10.0) -> None:
         deadline = time.monotonic() + timeout
@@ -225,6 +247,7 @@ class ValidateTmuxCleanupTests(unittest.TestCase):
     def _assert_signal_cleans_gcm_tmux(self, sig: signal.Signals, expected_rc: int) -> None:
         if not shutil.which("tmux"):
             self.skipTest("tmux not installed")
+        sentinel = self._start_sentinel_tmux(sig.name.lower())
         harness = self._write_gcm_harness()
         work = self.root / f"work-{sig.name.lower()}"
         work.mkdir()
@@ -253,6 +276,7 @@ class ValidateTmuxCleanupTests(unittest.TestCase):
         self.assertTrue((work / "exit-marker").is_file(), "existing EXIT trap was clobbered")
         self.assertEqual((work / "exit-marker").read_text(encoding="utf-8").strip(), f"exit_ran:{expected_rc}")
         self._wait_for_socket_gone(socket)
+        self.assertTrue(_tmux_server_alive(sentinel), "cleanup killed an unrelated sentinel tmux server")
 
     def test_sigint_cleans_gcm_tmux_server_and_preserves_exit_trap(self) -> None:
         self._assert_signal_cleans_gcm_tmux(signal.SIGINT, 130)
@@ -263,6 +287,7 @@ class ValidateTmuxCleanupTests(unittest.TestCase):
     def test_early_failure_cleans_gcm_tmux_server(self) -> None:
         if not shutil.which("tmux"):
             self.skipTest("tmux not installed")
+        sentinel = self._start_sentinel_tmux("fail")
         harness = self._write_gcm_harness()
         work = self.root / "work-fail"
         work.mkdir()
@@ -279,10 +304,12 @@ class ValidateTmuxCleanupTests(unittest.TestCase):
         self.assertRegex(socket, r"^groundwork-gcm-\d+-\d+$")
         self.assertTrue((work / "exit-marker").is_file(), "existing EXIT trap did not run on failure")
         self._wait_for_socket_gone(socket)
+        self.assertTrue(_tmux_server_alive(sentinel), "cleanup killed an unrelated sentinel tmux server")
 
     def test_subshell_pipe_pane_failure_still_cleans_gcm_tmux_server(self) -> None:
         if not shutil.which("tmux"):
             self.skipTest("tmux not installed")
+        sentinel = self._start_sentinel_tmux("pipe-fail")
         harness = self._write_gcm_harness(fail_pipe_pane=True)
         work = self.root / "work-pipe-fail"
         work.mkdir()
@@ -323,6 +350,7 @@ class ValidateTmuxCleanupTests(unittest.TestCase):
                         check=False,
                     ).stdout
                     self.assertNotIn(str(work), pane_cmd, f"orphaned tmux server {sock} survived subshell failure")
+        self.assertTrue(_tmux_server_alive(sentinel), "cleanup killed an unrelated sentinel tmux server")
 
 
 if __name__ == "__main__":

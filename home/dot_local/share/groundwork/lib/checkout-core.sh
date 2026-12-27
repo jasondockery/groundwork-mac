@@ -65,6 +65,7 @@ finish() {
 }
 
 trap finish EXIT
+trap 'finish; exit 129' HUP
 trap 'finish; exit 130' INT
 trap 'finish; exit 143' TERM
 
@@ -77,7 +78,7 @@ case "$-" in
   *m*) monitor_was_on=1 ;;
 esac
 set -m
-GIT_TERMINAL_PROMPT=0 git -C "$root" submodule update --init -- core &
+GIT_TERMINAL_PROMPT=0 git -C "$root" submodule update --init -- core </dev/null &
 child_pid=$!
 child_pgid="$child_pid"
 if [[ "$monitor_was_on" -eq 1 ]]; then
