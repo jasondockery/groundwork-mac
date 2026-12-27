@@ -23,6 +23,7 @@ Options:
   --karabiner   run only the Karabiner compatibility and process section
   --always-on-apps  run only the always-on-app relaunch section
   --spotlight   run only the Spotlight exclusions section
+  --exclusions  run only the macOS Developer & AI exclusions section
   --rex         run only the Rex terminal multiplexer section
   --syncthing   run only the Syncthing and groundwork-obsidian section
   --docker      run only the Docker section
@@ -98,6 +99,10 @@ Sections (all run by default):
   Spotlight     the folders Groundwork keeps out of Spotlight and the live
                 Search Privacy list, read only when administrator permission
                 is already cached; otherwise the recorded list.
+  Exclusions    (macOS) user-space Time Machine exclusions, .metadata_never_index
+                markers, bounded iCloud Desktop/Documents git repo check, and
+                quiet advisories for Spotlight Search Privacy, Developer Tools,
+                and Apple Intelligence & Siri. Read-only.
   Rex           whether the rex CLI is on PATH, ~/.config/rex/init.lua exists,
                 Rex.app is present on desktop Macs, and a user Rex server
                 service is active on systemd Linux/WSL2 hosts.
@@ -338,6 +343,36 @@ spotlight_section() {
   fi
   if [[ "$output" == *"  missing "* ]]; then
     note "Add the missing folders: groundwork-spotlight prepare"
+  fi
+}
+
+exclusions_section() {
+  heading "Developer & AI exclusions"
+
+  local os_name="${GROUNDWORK_DOCTOR_OS:-$(uname -s 2>/dev/null || true)}"
+  if [[ "$os_name" != "Darwin" ]]; then
+    note "macOS Developer & AI exclusion checks are macOS-only; nothing is claimed here."
+    return 0
+  fi
+  local helper="$HOME/.local/bin/groundwork-dev-exclusions"
+  if [[ ! -x "$helper" ]]; then
+    warn "groundwork-dev-exclusions is missing: $helper"
+    note "Restore it (this runs no install hooks): chezmoi apply --exclude=scripts ~/.local/bin/groundwork-dev-exclusions"
+    return 0
+  fi
+  local line status=0 output
+  output="$("$helper" status 2>&1)" || status=$?
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    case "$line" in
+      "ok    "*) ok "${line#ok    }" ;;
+      "warn  "*) warn "${line#warn  }" ;;
+      "note  "*) note "${line#note  }" ;;
+      *) note "$line" ;;
+    esac
+  done <<<"$output"
+  if [[ "$status" -ne 0 ]]; then
+    warn "The Developer & AI exclusions report is incomplete (exit $status)."
   fi
 }
 
@@ -1754,6 +1789,7 @@ while (($#)); do
     --karabiner) section="karabiner" ;;
     --always-on-apps) section="always-on-apps" ;;
     --spotlight) section="spotlight" ;;
+    --exclusions) section="exclusions" ;;
     --rex) section="rex" ;;
     --syncthing) section="syncthing" ;;
     --storage) section="storage" ;;
@@ -1789,6 +1825,7 @@ case "$section" in
     always_on_apps_section
     power_section
     spotlight_section
+    exclusions_section
     rex_section
     syncthing_section
     docker_section
@@ -1805,6 +1842,7 @@ case "$section" in
   karabiner) karabiner_section ;;
   always-on-apps) always_on_apps_section ;;
   spotlight) spotlight_section ;;
+  exclusions) exclusions_section ;;
   rex) rex_section ;;
   syncthing) syncthing_section ;;
   docker) docker_section ;;

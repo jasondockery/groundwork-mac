@@ -534,6 +534,9 @@ if [[ "$config_only" -eq 1 ]]; then
     "$HOME/.local/bin/groundwork-brave-browser" --auto-default || true
     "$HOME/.local/bin/groundwork-brave-browser" --notice
   fi
+  if [[ -x "$HOME/.local/bin/groundwork-dev-exclusions" ]]; then
+    "$HOME/.local/bin/groundwork-dev-exclusions" check --quiet || true
+  fi
 {{ end }}
   echo "Groundwork configuration applied using saved settings."
   echo "Routine upgrades and maintenance were not requested. Run update-all for those."
@@ -3092,6 +3095,9 @@ if [[ -x "$HOME/.local/bin/groundwork-path-shadow" ]]; then
   PATH="${GROUNDWORK_PATH_SHADOW_PATH-$PATH}" \
     GROUNDWORK_CLAUDE_CODE_OWNER="${claude_code_owner:-homebrew}" \
     "$HOME/.local/bin/groundwork-path-shadow" --summary || true
+fi
+if [[ "${platform:-}" == "darwin" && -x "$HOME/.local/bin/groundwork-dev-exclusions" ]]; then
+  "$HOME/.local/bin/groundwork-dev-exclusions" check --quiet || true
 fi
 printf '\nResult\n  SUCCESS%s\n' "$result_suffix"
 echo "  The shell reminder will stay quiet until the next stale window."

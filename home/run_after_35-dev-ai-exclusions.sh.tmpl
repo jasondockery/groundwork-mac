@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+{{ if eq .chezmoi.os "darwin" -}}
+# Apply user-space Time Machine exclusions (no sudo) and .metadata_never_index
+# markers for existing dev/AI churn directories. Inside update-all /
+# groundwork-update, advisories print once in the runner summary instead of
+# twice. Quiet when clean.
+if [[ -n "${GROUNDWORK_UPDATE_SCOPE:-}" ]]; then
+  "$HOME/.local/bin/groundwork-dev-exclusions" apply --quiet --no-advisories
+else
+  "$HOME/.local/bin/groundwork-dev-exclusions" apply --quiet
+fi
+{{ end -}}
