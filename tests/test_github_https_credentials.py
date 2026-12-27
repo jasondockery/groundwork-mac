@@ -94,6 +94,7 @@ class GitHubHttpsCredentialsTests(unittest.TestCase):
             "GIT_TERMINAL_PROMPT": "0",
             "GROUNDWORK_CORE_DIR": str(REPO / "core"),
             "GROUNDWORK_CODE_DIR": str(self.code_dir),
+            "GROUNDWORK_GH_TRUSTED_PATHS": "",
             "FAKE_GH_STATE": str(self.root),
             "FAKE_GH_ACCOUNTS": "jasondockery work-account",
         }

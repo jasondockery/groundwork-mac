@@ -31,13 +31,32 @@ fi
 
 marker="$(mktemp)"
 child_pid=""
+child_pgid=""
+
+stop_child_group() {
+  local grace=0
+  if [[ -n "$child_pgid" ]]; then
+    kill -TERM -- "-$child_pgid" 2>/dev/null || true
+    while kill -0 -- "-$child_pgid" 2>/dev/null && ((grace < 10)); do
+      sleep 0.1
+      grace=$((grace + 1))
+    done
+    # Freeze the entire group before SIGKILL so no member can fork out of the kill wave.
+    kill -STOP -- "-$child_pgid" 2>/dev/null || true
+    kill -KILL -- "-$child_pgid" 2>/dev/null || true
+  elif [[ -n "$child_pid" ]]; then
+    kill -TERM "$child_pid" 2>/dev/null || true
+    kill -STOP "$child_pid" 2>/dev/null || true
+    kill -KILL "$child_pid" 2>/dev/null || true
+  fi
+}
 
 finish() {
   if [[ -n "$child_pid" ]]; then
-    kill "$child_pid" 2>/dev/null || true
-    pkill -P "$child_pid" 2>/dev/null || true
+    stop_child_group
     wait "$child_pid" 2>/dev/null || true
     child_pid=""
+    child_pgid=""
   fi
   if [[ -n "$marker" ]]; then
     rm -f -- "$marker"
@@ -46,6 +65,7 @@ finish() {
 }
 
 trap finish EXIT
+trap 'finish; exit 129' HUP
 trap 'finish; exit 130' INT
 trap 'finish; exit 143' TERM
 
@@ -53,15 +73,25 @@ trap 'finish; exit 143' TERM
 # sleeper would outlive the checkout and fail the validator's process-group check.
 # The poll is short so an already-checked-out core does not add a second to
 # every update. The deadline is a failure, not a slow success.
-GIT_TERMINAL_PROMPT=0 git -C "$root" submodule update --init -- core &
+monitor_was_on=0
+case "$-" in
+  *m*) monitor_was_on=1 ;;
+esac
+set -m
+GIT_TERMINAL_PROMPT=0 git -C "$root" submodule update --init -- core </dev/null &
 child_pid=$!
+child_pgid="$child_pid"
+if [[ "$monitor_was_on" -eq 1 ]]; then
+  set -m
+else
+  set +m
+fi
 started="$(date +%s)"
 while kill -0 "$child_pid" 2>/dev/null; do
   now="$(date +%s)"
   if [[ $((now - started)) -ge "$deadline" ]]; then
     printf 'timed-out\n' >"$marker"
-    kill "$child_pid" 2>/dev/null || true
-    pkill -P "$child_pid" 2>/dev/null || true
+    stop_child_group
     break
   fi
   sleep 0.1
@@ -69,6 +99,7 @@ done
 status=0
 wait "$child_pid" || status=$?
 child_pid=""
+child_pgid=""
 
 if [[ -s "$marker" ]]; then
   echo "Groundwork: checking out core exceeded its ${deadline}s deadline." >&2

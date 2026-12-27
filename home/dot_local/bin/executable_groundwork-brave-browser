@@ -614,7 +614,8 @@ gui_session() {
 # observed not to exit in a scrubbed Linux environment), so this does not
 # depend on launch behavior.
 brave_intact() {
-  local app="$applications_dir/Brave Browser.app" pid="" waited=0 limit=0
+  local app="$applications_dir/Brave Browser.app" pid="" pgid="" waited=0 limit=0 grace=0 monitor_was_on=0
+  local interrupted=0 status=0 saved_hup saved_int saved_term
   local timeout="${GROUNDWORK_BRAVE_CHECK_TIMEOUT:-30}"
   python3 - "$app/Contents/Info.plist" <<'PY' || return 1
 import plistlib, sys
@@ -623,18 +624,78 @@ with open(sys.argv[1], "rb") as handle:
 sys.exit(0 if isinstance(version, str) and version else 1)
 PY
   limit=$((timeout * 10))
-  codesign --verify --deep --strict "$app" >/dev/null 2>&1 &
+  saved_hup="$(trap -p HUP || true)"
+  saved_int="$(trap -p INT || true)"
+  saved_term="$(trap -p TERM || true)"
+  trap 'interrupted=129; [[ -z "$pgid" ]] || kill -TERM -- "-$pgid" 2>/dev/null || true' HUP
+  trap 'interrupted=130; [[ -z "$pgid" ]] || kill -TERM -- "-$pgid" 2>/dev/null || true' INT
+  trap 'interrupted=143; [[ -z "$pgid" ]] || kill -TERM -- "-$pgid" 2>/dev/null || true' TERM
+  if [[ "$interrupted" -ne 0 ]]; then
+    if [[ -n "$saved_hup" ]]; then eval "$saved_hup"; else trap - HUP; fi
+    if [[ -n "$saved_int" ]]; then eval "$saved_int"; else trap - INT; fi
+    if [[ -n "$saved_term" ]]; then eval "$saved_term"; else trap - TERM; fi
+    return "$interrupted"
+  fi
+  case "$-" in
+    *m*) monitor_was_on=1 ;;
+  esac
+  set -m
+  codesign --verify --deep --strict "$app" </dev/null >/dev/null 2>&1 &
   pid=$!
+  pgid="$pid"
+  if [[ "$monitor_was_on" -eq 1 ]]; then
+    set -m
+  else
+    set +m
+  fi
   while kill -0 "$pid" 2>/dev/null; do
-    if ((waited >= limit)); then
-      kill "$pid" 2>/dev/null || true
+    if [[ "$interrupted" -ne 0 ]] || ((waited >= limit)); then
+      trap '' HUP INT TERM
+      kill -TERM -- "-$pgid" 2>/dev/null || true
+      grace=0
+      while kill -0 -- "-$pgid" 2>/dev/null && ((grace < 10)); do
+        sleep 0.1
+        grace=$((grace + 1))
+      done
+      # Freeze the entire group before SIGKILL so no member can fork out of the kill wave.
+      kill -STOP -- "-$pgid" 2>/dev/null || true
+      kill -KILL -- "-$pgid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
+      if [[ -n "$saved_hup" ]]; then eval "$saved_hup"; else trap - HUP; fi
+      if [[ -n "$saved_int" ]]; then eval "$saved_int"; else trap - INT; fi
+      if [[ -n "$saved_term" ]]; then eval "$saved_term"; else trap - TERM; fi
+      if [[ "$interrupted" -ne 0 ]]; then
+        return "$interrupted"
+      fi
       return 1
     fi
     sleep 0.1
     waited=$((waited + 1))
   done
-  wait "$pid"
+  if [[ "$interrupted" -ne 0 ]]; then
+    trap '' HUP INT TERM
+    kill -TERM -- "-$pgid" 2>/dev/null || true
+    grace=0
+    while kill -0 -- "-$pgid" 2>/dev/null && ((grace < 10)); do
+      sleep 0.1
+      grace=$((grace + 1))
+    done
+    kill -STOP -- "-$pgid" 2>/dev/null || true
+    kill -KILL -- "-$pgid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    if [[ -n "$saved_hup" ]]; then eval "$saved_hup"; else trap - HUP; fi
+    if [[ -n "$saved_int" ]]; then eval "$saved_int"; else trap - INT; fi
+    if [[ -n "$saved_term" ]]; then eval "$saved_term"; else trap - TERM; fi
+    return "$interrupted"
+  fi
+  wait "$pid" || status=$?
+  if [[ -n "$saved_hup" ]]; then eval "$saved_hup"; else trap - HUP; fi
+  if [[ -n "$saved_int" ]]; then eval "$saved_int"; else trap - INT; fi
+  if [[ -n "$saved_term" ]]; then eval "$saved_term"; else trap - TERM; fi
+  if [[ "$interrupted" -ne 0 ]]; then
+    return "$interrupted"
+  fi
+  return "$status"
 }
 
 # Runs one pass after a request. Brave as the default means done. Anything else
@@ -658,10 +719,16 @@ switch_default() { # previous
     announce "No desktop session, so Brave becomes the default browser on the next desktop update-all or groundwork-brave-browser --apply."
     return 0
   fi
-  if ! brave_intact; then
-    announce "Brave failed its code-signature check, so the default browser is unchanged. The next update-all tries again."
-    return 0
-  fi
+  local intact_rc=0
+  brave_intact || intact_rc=$?
+  case "$intact_rc" in
+    129 | 130 | 143) exit "$intact_rc" ;;
+    0) ;;
+    *)
+      announce "Brave failed its code-signature check, so the default browser is unchanged. The next update-all tries again."
+      return 0
+      ;;
+  esac
   try_set_default_browser
   if [[ "$(choice_get default-browser || true)" == "requested" ]]; then
     announce "Brave becomes the default browser once you confirm macOS's prompt. To go back: defaultbrowser ${1:-safari}"

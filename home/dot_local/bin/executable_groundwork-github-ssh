@@ -143,29 +143,86 @@ sha256_file() { # SHA-256 hex of a file, or "-" when it does not exist
 
 # A stalled SSH handshake is exactly the failure this command exists for, and
 # ConnectTimeout does not bound it (the TCP connect can succeed first). Every
-# probe runs under this watchdog: TERM, a short grace, then KILL, bounded reap.
+# probe runs in its own process group under this watchdog: TERM, a short grace,
+# then STOP -> KILL on the whole group, bounded reap. Caller HUP/INT/TERM traps
+# are saved, swapped for group teardown during the isolated run, and restored.
 run_bounded() {
-  local deadline="$1" out="$2"
+  local deadline="$1" out="$2" monitor_was_on=0 interrupted=0 status=0
+  local pid="" pgid="" grace=0 waited=0
+  local saved_hup saved_int saved_term
   shift 2
-  "$@" >"$out" 2>&1 &
-  local pid=$!
-  local waited=0
+  saved_hup="$(trap -p HUP || true)"
+  saved_int="$(trap -p INT || true)"
+  saved_term="$(trap -p TERM || true)"
+  trap 'interrupted=129; [[ -z "$pgid" ]] || kill -TERM -- "-$pgid" 2>/dev/null || true' HUP
+  trap 'interrupted=130; [[ -z "$pgid" ]] || kill -TERM -- "-$pgid" 2>/dev/null || true' INT
+  trap 'interrupted=143; [[ -z "$pgid" ]] || kill -TERM -- "-$pgid" 2>/dev/null || true' TERM
+  if [[ "$interrupted" -ne 0 ]]; then
+    if [[ -n "$saved_hup" ]]; then eval "$saved_hup"; else trap - HUP; fi
+    if [[ -n "$saved_int" ]]; then eval "$saved_int"; else trap - INT; fi
+    if [[ -n "$saved_term" ]]; then eval "$saved_term"; else trap - TERM; fi
+    return "$interrupted"
+  fi
+  case "$-" in
+    *m*) monitor_was_on=1 ;;
+  esac
+  set -m
+  "$@" </dev/null >"$out" 2>&1 &
+  pid=$!
+  pgid="$pid"
+  if [[ "$monitor_was_on" -eq 1 ]]; then
+    set -m
+  else
+    set +m
+  fi
   while kill -0 "$pid" 2>/dev/null; do
-    if ((waited >= deadline * 10)); then
-      kill "$pid" 2>/dev/null || true
-      local grace=0
-      while kill -0 "$pid" 2>/dev/null && ((grace < 10)); do
+    if [[ "$interrupted" -ne 0 ]] || ((waited >= deadline * 10)); then
+      trap '' HUP INT TERM
+      kill -TERM -- "-$pgid" 2>/dev/null || true
+      grace=0
+      while kill -0 -- "-$pgid" 2>/dev/null && ((grace < 10)); do
         sleep 0.1
         grace=$((grace + 1))
       done
-      kill -9 "$pid" 2>/dev/null || true
+      # Freeze the entire group before SIGKILL so no member can fork out of the kill wave.
+      kill -STOP -- "-$pgid" 2>/dev/null || true
+      kill -KILL -- "-$pgid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
+      if [[ -n "$saved_hup" ]]; then eval "$saved_hup"; else trap - HUP; fi
+      if [[ -n "$saved_int" ]]; then eval "$saved_int"; else trap - INT; fi
+      if [[ -n "$saved_term" ]]; then eval "$saved_term"; else trap - TERM; fi
+      if [[ "$interrupted" -ne 0 ]]; then
+        return "$interrupted"
+      fi
       return 124
     fi
     sleep 0.1
     waited=$((waited + 1))
   done
-  wait "$pid"
+  if [[ "$interrupted" -ne 0 ]]; then
+    trap '' HUP INT TERM
+    kill -TERM -- "-$pgid" 2>/dev/null || true
+    grace=0
+    while kill -0 -- "-$pgid" 2>/dev/null && ((grace < 10)); do
+      sleep 0.1
+      grace=$((grace + 1))
+    done
+    kill -STOP -- "-$pgid" 2>/dev/null || true
+    kill -KILL -- "-$pgid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    if [[ -n "$saved_hup" ]]; then eval "$saved_hup"; else trap - HUP; fi
+    if [[ -n "$saved_int" ]]; then eval "$saved_int"; else trap - INT; fi
+    if [[ -n "$saved_term" ]]; then eval "$saved_term"; else trap - TERM; fi
+    return "$interrupted"
+  fi
+  wait "$pid" || status=$?
+  if [[ -n "$saved_hup" ]]; then eval "$saved_hup"; else trap - HUP; fi
+  if [[ -n "$saved_int" ]]; then eval "$saved_int"; else trap - INT; fi
+  if [[ -n "$saved_term" ]]; then eval "$saved_term"; else trap - TERM; fi
+  if [[ "$interrupted" -ne 0 ]]; then
+    return "$interrupted"
+  fi
+  return "$status"
 }
 
 # Transport only: no key, agent, or password is ever offered, so nothing about
@@ -184,6 +241,12 @@ transport_probe() { # reachable | timed-out | unreachable
     -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
     -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
     -o LogLevel=ERROR -p "$port" "git@$host" || rc=$?
+  case "$rc" in
+    129 | 130 | 143)
+      rm -f "$out"
+      exit "$rc"
+      ;;
+  esac
   if [[ "$rc" -eq 124 ]]; then
     echo timed-out
   elif grep -qi 'permission denied' "$out"; then
@@ -215,6 +278,12 @@ auth_check() { # authenticated | denied | unknown
   run_bounded "$probe_deadline" "$out" \
     ssh -o BatchMode=yes -o ConnectTimeout=5 -o ConnectionAttempts=1 \
     -o NumberOfPasswordPrompts=0 -o LogLevel=ERROR git@github.com || rc=$?
+  case "$rc" in
+    129 | 130 | 143)
+      rm -f "$out"
+      exit "$rc"
+      ;;
+  esac
   if [[ "$rc" -eq 0 ]] || grep -qi 'successfully authenticated' "$out"; then
     echo authenticated
   elif grep -qi 'permission denied' "$out"; then
@@ -468,6 +537,12 @@ verify_route() { # prints ok | hostkey | timed-out | failed
     -o PreferredAuthentications=none -o PubkeyAuthentication=no \
     -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
     -o LogLevel=ERROR git@github.com || rc=$?
+  case "$rc" in
+    129 | 130 | 143)
+      rm -f "$tmp" "$out"
+      exit "$rc"
+      ;;
+  esac
   if grep -qi 'permission denied' "$out"; then
     verdict=ok
   elif grep -qi 'host key verification failed' "$out"; then

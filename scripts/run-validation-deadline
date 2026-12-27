@@ -101,7 +101,7 @@ def _terminate_owned_group_after_owner_death(grace_seconds: int) -> None:
         time.sleep(0.05)
     try:
         os.killpg(process_group, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
     os._exit(CLEANUP_UNCONFIRMED_STATUS)
 
@@ -372,11 +372,16 @@ def stop_group(
     ):
         return True
     try:
+        os.killpg(process_group, signal.SIGSTOP)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
         os.killpg(process_group, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         if supervisor_exited_unreaped(process):
             process.wait()
-        return True
+        if not group_running(process_group):
+            return True
     return wait_for_group_absence(process, process_group, grace_seconds)
 
 
@@ -401,11 +406,16 @@ def force_stop_group(
             return True
         time.sleep(0.05)
     try:
+        os.killpg(process_group, signal.SIGSTOP)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
         os.killpg(process_group, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         if supervisor_exited_unreaped(process):
             process.wait()
-        return True
+        if not group_running(process_group):
+            return True
     return wait_for_group_absence(process, process_group, grace_seconds)
 
 

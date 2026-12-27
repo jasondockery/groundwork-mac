@@ -106,6 +106,7 @@ cleanup() {
       cleanup_attempt=$((cleanup_attempt + 1))
     done
     if kill -0 -- "-$yazi_pid" 2>/dev/null; then
+      kill -STOP -- "-$yazi_pid" 2>/dev/null || true
       kill -KILL -- "-$yazi_pid" 2>/dev/null || true
     fi
   fi
