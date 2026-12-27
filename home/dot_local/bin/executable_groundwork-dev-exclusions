@@ -645,6 +645,52 @@ spotlight_record_contains() {
   return 1
 }
 
+spotlight_home_indexing_active() {
+  command -v mdls >/dev/null 2>&1 || return 1
+  local val=""
+  val="$(mdls -raw -name kMDItemDateAdded "$HOME" 2>/dev/null || true)"
+  val="$(printf '%s' "$val" | tr -d '\r\n')"
+  [[ -n "$val" && "$val" != "(null)" ]]
+}
+
+# User-space read-only Spotlight probe (no sudo).
+# Prints one of: indexed | excluded | inconclusive
+spotlight_probe_root_live() {
+  local root="$1" home_active="$2"
+  local have_mdls=0 have_mdfind=0 mdls_val="" count=""
+
+  if command -v mdfind >/dev/null 2>&1; then
+    have_mdfind=1
+    count="$(mdfind -count -onlyin "$root" "kMDItemFSName == '*'" 2>/dev/null | tr -d '[:space:]' || true)"
+    case "$count" in
+      [1-9]*)
+        if [[ "$count" =~ ^[1-9][0-9]*$ ]]; then
+          printf 'indexed\n'
+          return 0
+        fi
+        ;;
+    esac
+  fi
+
+  if command -v mdls >/dev/null 2>&1; then
+    have_mdls=1
+    mdls_val="$(mdls -raw -name kMDItemDateAdded "$root" 2>/dev/null | tr -d '\r\n' || true)"
+    if [[ -n "$mdls_val" && "$mdls_val" != "(null)" ]]; then
+      printf 'indexed\n'
+      return 0
+    fi
+  fi
+
+  if [[ "$home_active" -eq 1 && "$have_mdls" -eq 1 && "$mdls_val" == "(null)" ]]; then
+    if [[ "$have_mdfind" -eq 0 || "$count" == "0" ]]; then
+      printf 'excluded\n'
+      return 0
+    fi
+  fi
+
+  printf 'inconclusive\n'
+}
+
 run_spotlight_advisory() {
   spotlight_opted_out=0
   spotlight_plist_readable=0
@@ -658,6 +704,15 @@ run_spotlight_advisory() {
     return 0
   fi
 
+  local visible_roots=() root
+  while IFS= read -r root; do
+    [[ -n "$root" ]] || continue
+    visible_roots+=("$root")
+  done < <(spotlight_visible_roots)
+  if [[ "${#visible_roots[@]}" -eq 0 ]]; then
+    return 0
+  fi
+
   local plist live_exclusions="" line
   plist="$(spotlight_plist_file)"
   if [[ -r "$plist" && -f "$plist" ]]; then
@@ -666,31 +721,47 @@ run_spotlight_advisory() {
     fi
   fi
 
-  local live_keys=""
+  local live_keys="" home_active=0
   if [[ "$spotlight_plist_readable" -eq 1 ]]; then
     while IFS= read -r line; do
       [[ -n "$line" ]] || continue
       live_keys="${live_keys}|$(path_key "$line")|"
     done <<<"$live_exclusions"
+  elif spotlight_home_indexing_active; then
+    home_active=1
   fi
 
-  local root rkey
-  while IFS= read -r root; do
-    [[ -n "$root" ]] || continue
+  local rkey live_state
+  for root in "${visible_roots[@]}"; do
     rkey="$(path_key "$root")"
+    if ack_contains "spotlight" "$rkey"; then
+      spotlight_clean+=("$root")
+      continue
+    fi
     if [[ "$spotlight_plist_readable" -eq 1 ]]; then
       case "$live_keys" in
         *"|$rkey|"*) spotlight_clean+=("$root") ;;
         *) spotlight_missing+=("$root") ;;
       esac
     else
-      if spotlight_record_contains "$rkey" || ack_contains "spotlight" "$rkey"; then
-        spotlight_clean+=("$root")
-      else
-        spotlight_missing+=("$root")
-      fi
+      live_state="$(spotlight_probe_root_live "$root" "$home_active")"
+      case "$live_state" in
+        excluded)
+          spotlight_clean+=("$root")
+          ;;
+        indexed)
+          spotlight_missing+=("$root")
+          ;;
+        *)
+          if spotlight_record_contains "$rkey"; then
+            spotlight_clean+=("$root")
+          else
+            spotlight_missing+=("$root")
+          fi
+          ;;
+      esac
     fi
-  done < <(spotlight_visible_roots)
+  done
 }
 
 # --- App discovery helpers (shared by Developer Tools and Siri advisories) ---
@@ -805,24 +876,50 @@ devtools_granted=()
 devtools_acked=()
 devtools_flagged=()
 
-read_tcc_devtools_granted() {
-  local db="$1" out="" err=""
-  command -v sqlite3 >/dev/null 2>&1 || return 1
-  [[ -r "$db" && -f "$db" ]] || return 1
-  if out="$(sqlite3 -readonly "$db" "SELECT client FROM access WHERE service='kTCCServiceDeveloperTool' AND auth_value=2;" 2>/dev/null)"; then
+uri_encode_path() {
+  local raw="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -B -c 'import sys, urllib.parse; sys.stdout.write(urllib.parse.quote(sys.argv[1], safe="/"))' "$raw"
+    return 0
+  fi
+  local encoded="$raw"
+  encoded="${encoded//%/%25}"
+  encoded="${encoded//\?/%3F}"
+  encoded="${encoded//#/%23}"
+  encoded="${encoded// /%20}"
+  printf '%s' "$encoded"
+}
+
+query_tcc_devtools_target() {
+  local target="$1" out="" err=""
+  if out="$(sqlite3 -readonly "$target" "SELECT client FROM access WHERE service='kTCCServiceDeveloperTool' AND auth_value=2;" 2>/dev/null)"; then
     printf '%s\n' "$out"
     return 0
   fi
-  err="$(sqlite3 -readonly "$db" "SELECT client FROM access WHERE service='kTCCServiceDeveloperTool' AND auth_value=2;" 2>&1 || true)"
+  err="$(sqlite3 -readonly "$target" "SELECT client FROM access WHERE service='kTCCServiceDeveloperTool' AND auth_value=2;" 2>&1 || true)"
   case "$err" in
     *"no such column: auth_value"*)
-      if out="$(sqlite3 -readonly "$db" "SELECT client FROM access WHERE service='kTCCServiceDeveloperTool' AND allowed=1;" 2>/dev/null)"; then
+      if out="$(sqlite3 -readonly "$target" "SELECT client FROM access WHERE service='kTCCServiceDeveloperTool' AND allowed=1;" 2>/dev/null)"; then
         printf '%s\n' "$out"
         return 0
       fi
       ;;
   esac
   return 1
+}
+
+read_tcc_devtools_granted() {
+  local db="$1" uri_target=""
+  command -v sqlite3 >/dev/null 2>&1 || return 1
+  [[ -r "$db" && -f "$db" ]] || return 1
+  if query_tcc_devtools_target "$db"; then
+    return 0
+  fi
+  # A WAL-mode TCC.db in a non-writable directory without -shm cannot be opened
+  # by plain `sqlite3 -readonly` because SQLite attempts to create -shm.
+  # Fall back to URI mode with immutable=1 (strictly read-only).
+  uri_target="file:$(uri_encode_path "$db")?immutable=1"
+  query_tcc_devtools_target "$uri_target"
 }
 
 run_devtools_advisory() {
@@ -1012,9 +1109,7 @@ print_advisories() {
       printf '      open -R %s\n' "$(shell_quote "$item")"
     done
     echo '  Open Settings: open "x-apple.systempreferences:com.apple.Spotlight-Settings.extension"'
-    if [[ "$spotlight_plist_readable" -eq 0 ]]; then
-      echo "  After adding in Search Privacy: groundwork-dev-exclusions ack spotlight --all"
-    fi
+    echo "  After adding in Search Privacy (or intentionally skipped): groundwork-dev-exclusions ack spotlight --all"
   fi
 
   if [[ "${#devtools_flagged[@]}" -gt 0 ]]; then
@@ -1048,6 +1143,7 @@ print_advisories() {
       printf '    %s (%s)\n' "$display" "$bid"
     done
     echo '  Turn off "Learn from this App" for each app: open "x-apple.systempreferences:com.apple.Siri-Settings.extension"'
+    echo "  Once muted (or intentionally skipped): groundwork-dev-exclusions ack siri --all"
   fi
 
   if [[ "$has_any" -eq 0 && "$quiet" -eq 0 ]]; then
@@ -1125,9 +1221,7 @@ print_status() {
       echo "warn  Spotlight Search Privacy missing $(display_path "$item"): open -R $(shell_quote "$item")"
     done
     echo 'note  Spotlight Settings: open "x-apple.systempreferences:com.apple.Spotlight-Settings.extension"'
-    if [[ "$spotlight_plist_readable" -eq 0 ]]; then
-      echo "note  After adding in Search Privacy: groundwork-dev-exclusions ack spotlight --all"
-    fi
+    echo "note  After adding in Search Privacy (or intentionally skipped): groundwork-dev-exclusions ack spotlight --all"
   fi
 
   # Developer Tools (TCC)
@@ -1168,6 +1262,7 @@ print_status() {
       echo "warn  Apple Intelligence & Siri learning not muted: $display ($bid)"
     done
     echo 'note  Siri Settings: open "x-apple.systempreferences:com.apple.Siri-Settings.extension"'
+    echo "note  Acknowledge once muted (or intentionally skipped): groundwork-dev-exclusions ack siri --all"
   fi
 }
 

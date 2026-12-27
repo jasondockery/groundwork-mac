@@ -112,6 +112,53 @@ echo "sudo must never be called" >&2
 exit 95
 """
 
+MDLS_STUB = """#!/bin/bash
+set -eu
+printf 'mdls %s\\n' "$*" >>"$CMD_LOG"
+target="${!#}"
+python3 -B - "$SPOTLIGHT_META_JSON" "$target" <<'PY'
+import json, sys
+path, target = sys.argv[1], sys.argv[2]
+try:
+    with open(path, 'r', encoding='utf-8') as fh:
+        store = json.load(fh)
+except OSError:
+    sys.exit(1)
+mdls_map = store.get("mdls", {})
+if target not in mdls_map:
+    print("(null)")
+    sys.exit(0)
+print(mdls_map[target])
+PY
+"""
+
+MDFIND_STUB = """#!/bin/bash
+set -eu
+printf 'mdfind %s\\n' "$*" >>"$CMD_LOG"
+onlyin=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "-onlyin" && $# -ge 2 ]]; then
+    onlyin="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+python3 -B - "$SPOTLIGHT_META_JSON" "$onlyin" <<'PY'
+import json, sys
+path, target = sys.argv[1], sys.argv[2]
+try:
+    with open(path, 'r', encoding='utf-8') as fh:
+        store = json.load(fh)
+except OSError:
+    sys.exit(1)
+counts = store.get("mdfind", {})
+if target not in counts:
+    sys.exit(1)
+print(counts[target])
+PY
+"""
+
 
 def _write_plist_bundle(app_dir: Path, bundle_id: str, *, binary: bool = False) -> Path:
     contents = app_dir / "Contents"
@@ -147,13 +194,17 @@ class DevExclusionsFixture(unittest.TestCase):
         self.cmd_log = self.root / "commands.log"
         self.tm_state = self.root / "tm-excluded.txt"
         self.defaults_json = self.root / "defaults.json"
+        self.spotlight_meta_json = self.root / "spotlight-meta.json"
         self.spotlight_plist = self.root / "VolumeConfiguration.plist"
         self.tcc_db = self.root / "TCC.db"
 
         self._install_shim("tmutil", TMUTIL_STUB)
         self._install_shim("defaults", DEFAULTS_STUB)
         self._install_shim("sudo", SUDO_FORBIDDEN_STUB)
+        self._install_shim("mdls", MDLS_STUB)
+        self._install_shim("mdfind", MDFIND_STUB)
         self._set_defaults({"com.apple.assistant.support": {"Assistant Enabled": 0}})
+        self._set_spotlight_meta({})
 
         self.bash = "/bin/bash" if Path("/bin/bash").is_file() else shutil.which("bash")
         self.assertIsNotNone(self.bash)
@@ -166,6 +217,9 @@ class DevExclusionsFixture(unittest.TestCase):
 
     def _set_defaults(self, data: dict) -> None:
         self.defaults_json.write_text(json.dumps(data), encoding="utf-8")
+
+    def _set_spotlight_meta(self, data: dict) -> None:
+        self.spotlight_meta_json.write_text(json.dumps(data), encoding="utf-8")
 
     def _write_spotlight_plist(self, exclusions: list[str], *, binary: bool = True) -> None:
         fmt = plistlib.FMT_BINARY if binary else plistlib.FMT_XML
@@ -204,6 +258,7 @@ class DevExclusionsFixture(unittest.TestCase):
             "CMD_LOG": str(self.cmd_log),
             "TM_STATE": str(self.tm_state),
             "DEFAULTS_JSON": str(self.defaults_json),
+            "SPOTLIGHT_META_JSON": str(self.spotlight_meta_json),
             "GROUNDWORK_DEV_EXCLUSIONS_OS": os_name,
             "GROUNDWORK_DEV_EXCLUSIONS_APP_DIRS": f"{self.sys_apps}:{self.user_apps}:{self.util_apps}",
             "GROUNDWORK_DEV_EXCLUSIONS_TCC_DB": str(self.tcc_db),
@@ -473,15 +528,69 @@ class DevExclusionsFixture(unittest.TestCase):
         self.assertIn("~/worktrees", res.stdout)
         self.assertIn(f"open -R {wt}", res.stdout)
         self.assertIn('open "x-apple.systempreferences:com.apple.Spotlight-Settings.extension"', res.stdout)
+        self.assertIn("groundwork-dev-exclusions ack spotlight --all", res.stdout)
         self.assertNotIn("~/code", res.stdout)
         # Dot-folder ~/.t3 is NEVER nagged for Spotlight Search Privacy (#145).
         self.assertNotIn("~/.t3", res.stdout)
+
+        # Acknowledging ~/worktrees silences it even when live plist is readable.
+        self.assertEqual(self._run("ack", "spotlight", "--all").returncode, 0)
+        self.assertEqual(self._run("check", "--quiet").stdout, "")
+        self.assertEqual(self._run("reset-ack", "--yes").returncode, 0)
+        self.assertIn("~/worktrees", self._run("check", "--quiet").stdout)
 
         # Adding ~/worktrees to live plist makes it completely quiet.
         self._write_spotlight_plist([str(code), str(wt)], binary=False)
         res_clean = self._run("check", "--quiet")
         self.assertEqual(res_clean.returncode, 0)
         self.assertEqual(res_clean.stdout, "")
+
+    def test_spotlight_advisory_live_metadata_when_plist_unreadable(self) -> None:
+        code = self.home / "code"
+        wt = self.home / "worktrees"
+        code.mkdir()
+        wt.mkdir()
+        (wt / ".metadata_never_index").touch()
+        self.tm_state.write_text(f"{wt}\n", encoding="utf-8")
+
+        # Plist absent (unreadable without sudo).
+        # 1) ~/worktrees is excluded live (mdls=(null) while $HOME is indexed, mdfind=0)
+        #    and is NOT in spotlight-exclusions.tsv -> must stay quiet!
+        # 2) ~/code IS in spotlight-exclusions.tsv (stale record), but live mdls/mdfind
+        #    prove it is indexed -> stale record must NOT hide live evidence!
+        gw_state = self.state / "groundwork"
+        gw_state.mkdir(parents=True)
+        (gw_state / "spotlight-exclusions.tsv").write_text(f"groundwork\t{code}\n", encoding="utf-8")
+        self._set_spotlight_meta({
+            "mdls": {
+                str(self.home): "2024-04-12 14:13:25 +0000",
+                str(wt): "(null)",
+                str(code): "2026-12-27 01:00:00 +0000",
+            },
+            "mdfind": {
+                str(wt): 0,
+                str(code): 42,
+            },
+        })
+
+        res = self._run("check", "--quiet")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("~/code", res.stdout)
+        self.assertNotIn("~/worktrees", res.stdout)
+
+        # Once ~/code is also excluded live, check --quiet is completely silent.
+        self._set_spotlight_meta({
+            "mdls": {
+                str(self.home): "2024-04-12 14:13:25 +0000",
+                str(wt): "(null)",
+                str(code): "(null)",
+            },
+            "mdfind": {
+                str(wt): 0,
+                str(code): 0,
+            },
+        })
+        self.assertEqual(self._run("check", "--quiet").stdout, "")
 
     def test_spotlight_advisory_uses_groundwork_spotlight_record_and_ack_and_opt_out(self) -> None:
         code = self.home / "code"
@@ -551,6 +660,39 @@ class DevExclusionsFixture(unittest.TestCase):
             ("kTCCServiceDeveloperTool", "com.todesktop.230313mzl4w4u92", 2),
         ])
         self.assertEqual(self._run("check", "--quiet").stdout, "")
+
+    def test_devtools_wal_mode_tcc_db_in_readonly_dir_without_shm(self) -> None:
+        _write_plist_bundle(self.sys_apps / "Ghostty.app", "com.mitchellh.ghostty")
+        _write_plist_bundle(self.sys_apps / "Cursor.app", "com.todesktop.230313mzl4w4u92")
+
+        # Directory with spaces + WAL-mode TCC.db + chmod 0555 + no -shm file.
+        ro_dir = self.root / "TCC Support Dir"
+        ro_dir.mkdir()
+        wal_db = ro_dir / "TCC.db"
+        conn = sqlite3.connect(str(wal_db))
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("CREATE TABLE access (service TEXT, client TEXT, auth_value INTEGER)")
+            conn.execute(
+                "INSERT INTO access VALUES (?, ?, ?)",
+                ("kTCCServiceDeveloperTool", "com.mitchellh.ghostty", 2),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        for sidecar in (ro_dir / "TCC.db-shm", ro_dir / "TCC.db-wal"):
+            if sidecar.exists():
+                sidecar.unlink()
+        ro_dir.chmod(0o555)
+        self.addCleanup(lambda: ro_dir.chmod(0o755))
+
+        res = self._run("check", "--quiet", extra={"GROUNDWORK_DEV_EXCLUSIONS_TCC_DB": str(wal_db)})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # Ghostty is granted in WAL TCC.db via immutable=1 URI fallback; Cursor is flagged.
+        self.assertNotIn("Ghostty (com.mitchellh.ghostty)", res.stdout)
+        self.assertIn("Cursor (com.todesktop.230313mzl4w4u92)", res.stdout)
+        self.assertNotIn("TCC.db is not readable", res.stdout)
+        self.assertFalse((ro_dir / "TCC.db-shm").exists())
 
     def test_devtools_unreadable_tcc_and_newly_installed_app_ack_flow(self) -> None:
         _write_plist_bundle(self.sys_apps / "Ghostty.app", "com.mitchellh.ghostty")
@@ -622,6 +764,11 @@ class DevExclusionsFixture(unittest.TestCase):
         self.assertNotIn("Ghostty (com.mitchellh.ghostty)", res.stdout)
         self.assertNotIn("Obsidian (md.obsidian)", res.stdout)
         self.assertIn('open "x-apple.systempreferences:com.apple.Siri-Settings.extension"', res.stdout)
+        self.assertIn("groundwork-dev-exclusions ack siri --all", res.stdout)
+
+        status_res = self._run("status")
+        self.assertEqual(status_res.returncode, 0, status_res.stderr)
+        self.assertIn("groundwork-dev-exclusions ack siri --all", status_res.stdout)
 
         # Muting the rest makes it completely quiet.
         self._set_defaults({
@@ -682,6 +829,11 @@ class DevExclusionsFixture(unittest.TestCase):
         empty = self.root / "empty.toml"
         empty.write_text("", encoding="utf-8")
 
+        chezmoi_env = self._env()
+        chezmoi_dir = str(Path(chezmoi).parent)
+        if chezmoi_dir not in chezmoi_env["PATH"].split(":"):
+            chezmoi_env["PATH"] = f"{chezmoi_dir}:{chezmoi_env['PATH']}"
+
         for target_os, expect_call in (("darwin", True), ("linux", False)):
             data = {
                 "name": "CI User",
@@ -720,6 +872,7 @@ class DevExclusionsFixture(unittest.TestCase):
                     capture_output=True,
                     check=False,
                     cwd=REPO,
+                    env=chezmoi_env,
                 )
                 self.assertEqual(rendered.returncode, 0, rendered.stderr)
                 self.assertEqual(expected in rendered.stdout, expect_for_os, (template.name, target_os))
