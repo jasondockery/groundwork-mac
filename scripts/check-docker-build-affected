@@ -64,12 +64,38 @@ def classify_git_event(
     base_sha: str,
     head_sha: str,
 ) -> tuple[bool, str, list[str]]:
-    if event != "pull_request":
+    if event not in {"pull_request", "push"}:
         return True, f"event {event or 'unknown'} always builds the image", []
     if not base_sha or not head_sha:
-        return True, "missing pull_request base or head SHA (fail closed)", []
+        return True, f"missing {event} base or head SHA (fail closed)", []
     if not SHA_RE.fullmatch(base_sha) or not SHA_RE.fullmatch(head_sha):
-        return True, "malformed pull_request base or head SHA (fail closed)", []
+        return True, f"malformed {event} base or head SHA (fail closed)", []
+    if event == "push":
+        if set(base_sha) == {"0"}:
+            return True, "initial push has no prior commit (fail closed)", []
+        try:
+            ancestor = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo),
+                    "merge-base",
+                    "--is-ancestor",
+                    base_sha,
+                    head_sha,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return True, f"git merge-base failed ({exc.__class__.__name__}; fail closed)", []
+        if ancestor.returncode != 0:
+            return True, "push base SHA is not an ancestor of head SHA (fail closed)", []
+        diff_range = f"{base_sha}..{head_sha}"
+    else:
+        diff_range = f"{base_sha}...{head_sha}"
     try:
         result = subprocess.run(
             [
@@ -82,7 +108,7 @@ def classify_git_event(
                 "--name-only",
                 "--no-renames",
                 "-z",
-                f"{base_sha}...{head_sha}",
+                diff_range,
             ],
             capture_output=True,
             text=True,
@@ -152,9 +178,23 @@ def run_static_check(repo: pathlib.Path) -> list[str]:
     from_lines = [line.strip() for line in lines if re.match(r"^\s*FROM\s+", line, flags=re.IGNORECASE)]
     if not from_lines:
         errors.append("Dockerfile contains no FROM instruction")
+    seen_stages: set[str] = set()
     for from_line in from_lines:
-        if not re.search(r"@sha256:[0-9a-f]{64}(\s+AS\s+\S+)?$", from_line, flags=re.IGNORECASE):
+        match = re.match(
+            r"^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?$",
+            from_line,
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            errors.append(f"Dockerfile FROM instruction could not be parsed: {from_line}")
+            continue
+        image_ref, stage_name = match.group(1), match.group(2)
+        if image_ref.lower() not in seen_stages and not re.search(
+            r"@sha256:[0-9a-f]{64}$", image_ref, flags=re.IGNORECASE
+        ):
             errors.append(f"Dockerfile FROM instruction is not digest-pinned: {from_line}")
+        if stage_name:
+            seen_stages.add(stage_name.lower())
 
     copy_sources = extract_copy_sources(text)
     if not copy_sources:

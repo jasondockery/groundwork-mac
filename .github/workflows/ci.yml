@@ -538,8 +538,8 @@ jobs:
         id: classify
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           started="$(date +%s)"
           python3 -B scripts/check-docker-build-affected \
@@ -566,6 +566,12 @@ jobs:
         id: buildkit
         if: ${{ steps.classify.outputs.should_build != 'false' }}
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # ubuntu-26.04 runs Docker Engine with the containerd image store
+          # (io.containerd.snapshotter.v1), so the native docker driver supports
+          # GHA cache import/export while loading directly into the local daemon
+          # without the 84-115s OCI tarball export and `docker load` copy.
+          driver: docker
 
       - name: Record BuildKit setup timing
         id: buildkit-time
@@ -584,6 +590,29 @@ jobs:
         if: ${{ steps.classify.outputs.should_build != 'false' }}
         run: echo "epoch=$(date +%s)" >>"$GITHUB_OUTPUT"
 
+      - name: Export base layer cache
+        id: base-cache
+        continue-on-error: true
+        if: ${{ steps.classify.outputs.should_build != 'false' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          DOCKER_BUILD_SUMMARY: "false"
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          context: .
+          target: base
+          platforms: linux/amd64
+          push: false
+          load: false
+          cache-from: type=gha
+          # Export only the stable `base` stage (apt + headless tools + chezmoi
+          # binary) with zstd compression. Exporting the ~4.6 GB `chezmoi apply`
+          # layer took ~386s on main, blew through the 10 GB GHA cache quota,
+          # and missed on every PR that edited home/.
+          cache-to: type=gha,mode=max,compression=zstd,force-compression=true
+          secrets: |
+            github_token=${{ github.token }}
+
       - name: Build amd64 image
         id: image-build
         if: ${{ steps.classify.outputs.should_build != 'false' }}
@@ -595,23 +624,12 @@ jobs:
           context: .
           platforms: linux/amd64
           push: false
-          # Same load into the local Docker daemon as `load: true`, but without
-          # gzip-compressing the freshly built layers just to decompress them
-          # again in `docker load`. Main run 41177290877 spent 187s of its
-          # 255s image export compressing layers (#17).
-          outputs: type=docker,compression=uncompressed
+          load: true
           tags: groundwork/scratch:ci-${{ github.run_id }}-${{ github.run_attempt }}
           labels: |
             dev.roost.ephemeral=true
             dev.roost.built=${{ steps.scratch.outputs.built }}
           cache-from: type=gha
-          # PRs read the default-branch cache; exporting each PR's full image
-          # duplicated minutes of transfer without seeding later PR builds.
-          # Because `outputs` above disables compression for the local
-          # `docker load`, force zstd compression on the cache export so
-          # BuildKit does not upload multi-gigabyte uncompressed blobs that
-          # blow past the 10 GB GHA cache quota and evict base layers (#17).
-          cache-to: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && 'type=gha,mode=max,compression=zstd,force-compression=true' || '' }}
           secrets: |
             github_token=${{ github.token }}
 
@@ -638,6 +656,7 @@ jobs:
         if: ${{ always() }}
         env:
           JOB_STARTED_EPOCH: ${{ steps.job-start.outputs.epoch }}
+          EVENT_NAME: ${{ github.event_name }}
           CLASSIFY_OUTCOME: ${{ steps.classify.outcome }}
           CLASSIFY_SECONDS: ${{ steps.classify.outputs.seconds }}
           SHOULD_BUILD: ${{ steps.classify.outputs.should_build }}
@@ -673,12 +692,18 @@ jobs:
             } >"$RUNNER_TEMP/docker-build-phases.tsv"
             result=passed
             [ "$STATIC_OUTCOME" = success ] || result=failed
+            if [ "$EVENT_NAME" = pull_request ]; then
+              skip_scope="skipped on unaffected PR"
+              receipt_scope="verify unaffected PR skips image build safely and passes Dockerfile static check"
+            else
+              skip_scope="skipped on unaffected ${EVENT_NAME:-push}"
+              receipt_scope="verify unaffected ${EVENT_NAME:-push} skips image build safely and passes Dockerfile static check"
+            fi
             {
-              printf 'Build scope\tskipped on unaffected PR\n'
+              printf 'Build scope\t%s\n' "$skip_scope"
               printf 'Classification\t%s\n' "${CLASSIFY_REASON:-no image inputs changed}"
               printf 'Dockerfile static check\t%s\n' "$static_result"
             } >"$RUNNER_TEMP/docker-build-facts.tsv"
-            receipt_scope="verify unaffected PR skips image build safely and passes Dockerfile static check"
             receipt_proof_type="affected-input classification and Dockerfile static check"
             receipt_cache_state="not-applicable"
           else
@@ -713,7 +738,7 @@ jobs:
             {
               printf 'Target platform\tlinux/amd64\n'
               printf 'Classification\t%s\n' "${CLASSIFY_REASON:-always build}"
-              printf 'GHA cache\timport and export configured; exact reuse remains in the action log\n'
+              printf 'GHA cache\tbase-stage import configured; default branch exports base stage only\n'
               printf 'Image digest\t%s\n' "${IMAGE_DIGEST:-unavailable}"
               printf 'Image ID\t%s\n' "${IMAGE_ID:-unavailable}"
               printf 'Exact-ID cleanup\t%s\n' "$cleanup_proof"
