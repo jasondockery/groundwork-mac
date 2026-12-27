@@ -67,12 +67,14 @@ action may be closed and reopened as part of its own upgrade. --no-app-quit
 keeps every running app open instead, deferring its upgrade, for this
 invocation only.
 
-When the chezmoi source checkout is not on main, is behind origin/main, or has
-uncommitted files, the command prints a warning before it syncs and repeats
-that warning in the final summary. It does not switch, stash, or reset the
-checkout. If the fetch of origin/main cannot finish, the warning says it could
-not check and the update continues. --quiet-apply-source or
-GROUNDWORK_QUIET_APPLY_SOURCE=1 silences that warning for this run only.
+When the chezmoi source checkout is not on main, has diverged from origin/main,
+has uncommitted files, or could not be checked, the command prints a warning
+before it syncs and repeats that warning in the final summary (clean main that
+is simply behind origin/main stays silent because update-all fast-forwards it).
+It does not switch, stash, or reset the checkout. If the fetch of origin/main
+cannot finish, the warning says it could not check and the update continues.
+--quiet-apply-source or GROUNDWORK_QUIET_APPLY_SOURCE=1 silences that warning
+for this run only.
 EOF
 }
 
@@ -184,11 +186,12 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Warn before sync when this checkout is not main, is behind origin/main, or is
-# dirty. The helper fetches origin/main and does not switch, stash, or reset.
-# A missing helper (the update that first ships it) skips the early warning;
-# the runner repeats it in the summary once the helper is installed. Failure
-# to observe the checkout must not fail the update.
+# Warn before sync when this checkout is not main, has diverged from
+# origin/main, is dirty, or could not be checked (clean main simply behind
+# origin/main stays silent). The helper fetches origin/main and does not
+# switch, stash, or reset. A missing helper (the update that first ships it)
+# skips the early warning; the runner repeats it in the summary once the helper
+# is installed. Failure to observe the checkout must not fail the update.
 gw_apply_source="$HOME/.local/bin/groundwork-apply-source-warning"
 if [[ -x "$gw_apply_source" ]]; then
   "$gw_apply_source" || true

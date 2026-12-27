@@ -20186,14 +20186,17 @@ esac
 SH
   chmod +x "$browser_doctor/bin/uname" "$browser_doctor/bin/chezmoi" "$browser_doctor/bin/brew"
   # Seal the host: the doctor also detects apps under GROUNDWORK_APPLICATIONS_DIR
-  # (default /Applications), where the hosted macOS runner preinstalls Chrome.
+  # (default /Applications), where the hosted macOS runner preinstalls Chrome,
+  # and GROUNDWORK_USER_APPLICATIONS_DIR (default ~/Applications).
   browser_doctor_apps="$browser_doctor/Applications"
-  mkdir -p "$browser_doctor_apps"
+  browser_doctor_user_apps="$browser_doctor/UserApplications"
+  mkdir -p "$browser_doctor_apps" "$browser_doctor_user_apps"
   run_browser_doctor() {
     # A host defaultbrowser would answer this fixture. Point at a path that is
     # not installed so the report stays the sealed "not installed" case.
     env PATH="$browser_doctor/bin:$PATH" DOCTOR_BROWSER_DATA="$1" INSTALLED_CASKS="$2" \
       GROUNDWORK_APPLICATIONS_DIR="${3:-$browser_doctor_apps}" \
+      GROUNDWORK_USER_APPLICATIONS_DIR="${4:-$browser_doctor_user_apps}" \
       GROUNDWORK_BRAVE_DEFAULTBROWSER="$browser_doctor/bin/defaultbrowser-absent" \
       /bin/bash home/dot_local/bin/executable_groundwork-doctor --browser
   }
@@ -20245,8 +20248,9 @@ SH
   grep -qF 'Current release posture: preview' <<<"$browser_doctor_out"
   grep -qF 'headless setup selects no GUI browser' <<<"$browser_doctor_out"
   grep -qF -- '--browser' < <(/bin/bash home/dot_local/bin/executable_groundwork-doctor --help)
-  # The applications dir is the only non-brew Chrome probe: a fake Chrome app
-  # there must be detected (proves the fixture seam is live), and only there.
+  # GROUNDWORK_APPLICATIONS_DIR and GROUNDWORK_USER_APPLICATIONS_DIR are the
+  # only non-brew Chrome probes: a fake Chrome app in either dir must be
+  # detected (proves both fixture seams are live), and only there.
   browser_doctor_fake_apps="$browser_doctor/FakeApplications"
   mkdir -p "$browser_doctor_fake_apps/Google Chrome.app" "$browser_doctor_fake_apps/Google Chrome Beta.app"
   browser_doctor_out="$(run_browser_doctor \
@@ -20256,6 +20260,15 @@ SH
     || fail "doctor must detect Chrome through GROUNDWORK_APPLICATIONS_DIR"
   grep -qF 'Chrome Beta is still installed' <<<"$browser_doctor_out" \
     || fail "doctor must detect Chrome Beta through GROUNDWORK_APPLICATIONS_DIR"
+  browser_doctor_fake_user_apps="$browser_doctor/FakeUserApplications"
+  mkdir -p "$browser_doctor_fake_user_apps/Google Chrome.app" "$browser_doctor_fake_user_apps/Google Chrome Beta.app"
+  browser_doctor_out="$(run_browser_doctor \
+    '{"headless":false,"password_manager":"bitwarden","release_posture":"current","xcode":false,"beta":false}' \
+    'brave-browser' "$browser_doctor_apps" "$browser_doctor_fake_user_apps")"
+  grep -qF "remove $browser_doctor_fake_user_apps/Google Chrome.app by hand" <<<"$browser_doctor_out" \
+    || fail "doctor must detect Chrome through GROUNDWORK_USER_APPLICATIONS_DIR"
+  grep -qF "Remove $browser_doctor_fake_user_apps/Google Chrome Beta.app by hand" <<<"$browser_doctor_out" \
+    || fail "doctor must detect Chrome Beta through GROUNDWORK_USER_APPLICATIONS_DIR"
 
   check "doctor: a version-alias symlink is one owner, not two"
   # Real-machine regression, 2026-07-27. mise exposes installs/node/lts as a
