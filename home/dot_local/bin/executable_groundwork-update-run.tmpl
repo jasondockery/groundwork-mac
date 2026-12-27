@@ -46,10 +46,12 @@ Homebrew's normal quit-and-replace behavior applies by default, the same as
 running `brew upgrade` yourself: a cask that declares a safe quit action may
 be closed and reopened as part of its own upgrade. --no-app-quit keeps every
 running app open instead, deferring its upgrade, for this invocation only.
-When the chezmoi source checkout is not on main, is behind origin/main, or has
-uncommitted files, the final summary repeats that warning. The check does not
-switch, stash, or reset the checkout. --quiet-apply-source or
-GROUNDWORK_QUIET_APPLY_SOURCE=1 silences it for this run only.
+When the chezmoi source checkout is not on main, has diverged from origin/main,
+has uncommitted files, or could not be checked, the final summary repeats that
+warning (clean main that is simply behind origin/main stays silent because
+update-all fast-forwards it). The check does not switch, stash, or reset the
+checkout. --quiet-apply-source or GROUNDWORK_QUIET_APPLY_SOURCE=1 silences it
+for this run only.
 EOF
 }
 

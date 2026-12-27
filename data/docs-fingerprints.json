@@ -18,8 +18,8 @@
       "lastmod": "2026-12-25"
     },
     "apps.html": {
-      "sha256": "e539fb4825d92f6d0d9965c2289aec1ddf7957768cb6816bab63d65c2889c5bc",
-      "lastmod": "2026-12-25"
+      "sha256": "99a8eab259d1959c01cc5cd14ba2111f63fc62f1b7022fadb63c5a28976cc0f5",
+      "lastmod": "2026-12-26"
     },
     "cheatsheet.html": {
       "sha256": "b4aac4bd3b36b4cf8310fe01fd5805fb3a3ccab4a7c6d85f523a0185a045403e",
@@ -38,7 +38,7 @@
       "lastmod": "2026-08-11"
     },
     "commands.html": {
-      "sha256": "f971a3b7129d6518c093592c09418ae2b1019d89ab87e0c348a74f7d0f6b9afb",
+      "sha256": "0372336850150f0b5c57bcf58d72d9330b1933ef5b8fca9544469ac48301d656",
       "lastmod": "2026-12-26"
     },
     "customizing.html": {
@@ -186,8 +186,8 @@
       "lastmod": "2026-12-25"
     },
     "troubleshooting.html": {
-      "sha256": "7a8464dcf4e85b7f49824bfc186562df87eb5010e0ee90bd2baaf664f0ffdfb1",
-      "lastmod": "2026-12-25"
+      "sha256": "296ea57b616759f367f8af56b7e64bc5b1f552f8d27fa262f11c016e939529b9",
+      "lastmod": "2026-12-26"
     },
     "web-dev.html": {
       "sha256": "e384668191118b00dd30b2f0210d98d8b8b45d865b2b88f06dd856e9b71a3d3c",

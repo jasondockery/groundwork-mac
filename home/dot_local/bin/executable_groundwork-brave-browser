@@ -61,6 +61,7 @@ state_dir="${GROUNDWORK_STATE_DIR:-$HOME/.local/state/groundwork}/brave"
 share_dir="${GROUNDWORK_BRAVE_SHARE_DIR:-$HOME/.local/share/groundwork}"
 extension_dir="${GROUNDWORK_BRAVE_EXTENSION_DIR:-$HOME/Library/Application Support/BraveSoftware/Brave-Browser/External Extensions}"
 applications_dir="${GROUNDWORK_APPLICATIONS_DIR:-/Applications}"
+user_applications_dir="${GROUNDWORK_USER_APPLICATIONS_DIR:-$HOME/Applications}"
 brew_bin="${GROUNDWORK_BREW_BIN:-brew}"
 defaultbrowser_bin="${GROUNDWORK_BRAVE_DEFAULTBROWSER:-defaultbrowser}"
 adopt_bin="${GROUNDWORK_BRAVE_ADOPT_BIN:-$HOME/.local/bin/groundwork-app-adopt}"
@@ -306,12 +307,22 @@ app_present() {
   [[ -e "$applications_dir/$1" ]]
 }
 
-chrome_stable_present() {
-  cask_installed google-chrome || app_present "Google Chrome.app"
-}
-
-chrome_beta_present() {
-  cask_installed "google-chrome@beta" || app_present "Google Chrome Beta.app"
+chrome_app_path() {
+  local bundle="$1"
+  if [[ -e "$applications_dir/$bundle" ]]; then
+    printf '%s' "$applications_dir/$bundle"
+    return 0
+  fi
+  if [[ -e "$user_applications_dir/$bundle" ]]; then
+    if [[ "$user_applications_dir" == "$HOME/Applications" ]]; then
+      # shellcheck disable=SC2088 # Display path using literal tilde.
+      printf '~/Applications/%s' "$bundle"
+    else
+      printf '%s' "$user_applications_dir/$bundle"
+    fi
+    return 0
+  fi
+  return 1
 }
 
 brave_installed() {
@@ -413,11 +424,16 @@ open_profile() {
 }
 
 chrome_notice() {
-  if chrome_stable_present; then
+  local app_path=""
+  if cask_installed google-chrome; then
     say "Chrome is no longer Groundwork-managed. Import with brave://settings/importData, then remove it by hand with: brew uninstall --cask google-chrome"
+  elif app_path="$(chrome_app_path "Google Chrome.app")"; then
+    say "Chrome is no longer Groundwork-managed. Import with brave://settings/importData, then remove $app_path by hand (for example, move it to Trash)."
   fi
-  if chrome_beta_present; then
+  if cask_installed "google-chrome@beta"; then
     say "Chrome Beta is still installed but is no longer Groundwork-managed. No app or browser data is removed. Remove it by hand with: brew uninstall --cask google-chrome@beta"
+  elif app_path="$(chrome_app_path "Google Chrome Beta.app")"; then
+    say "Chrome Beta is still installed but is no longer Groundwork-managed. No app or browser data is removed. Remove $app_path by hand (for example, move it to Trash)."
   fi
 }
 
@@ -838,11 +854,16 @@ cmd_doctor() {
   else
     printf '  note  %s\n' "Brave policy profile: unknown (profiles is not available or its output could not be read)."
   fi
-  if chrome_stable_present; then
+  local app_path=""
+  if cask_installed google-chrome; then
     printf '  note  %s\n' "Chrome is still installed and is no longer Groundwork-managed. Import with brave://settings/importData, then remove it by hand with: brew uninstall --cask google-chrome"
+  elif app_path="$(chrome_app_path "Google Chrome.app")"; then
+    printf '  note  %s\n' "Chrome is still installed and is no longer Groundwork-managed. Import with brave://settings/importData, then remove $app_path by hand (for example, move it to Trash)."
   fi
-  if chrome_beta_present; then
+  if cask_installed "google-chrome@beta"; then
     printf '  note  %s\n' "Chrome Beta is still installed but is no longer Groundwork-managed. No app or browser data is removed. Remove it by hand with: brew uninstall --cask google-chrome@beta"
+  elif app_path="$(chrome_app_path "Google Chrome Beta.app")"; then
+    printf '  note  %s\n' "Chrome Beta is still installed but is no longer Groundwork-managed. No app or browser data is removed. Remove $app_path by hand (for example, move it to Trash)."
   fi
 }
 

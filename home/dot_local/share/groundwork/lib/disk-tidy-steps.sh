@@ -127,21 +127,44 @@ dc_act_apt_cache() {
 
 # ---- Simulators: Mac -------------------------------------------------------------
 
+dc_simctl_verified=0
+dc_simctl_unavailable_reason=""
+
 dc_simctl_usable() {
   local status=0
+  if [[ -n "$dc_simctl_unavailable_reason" ]]; then
+    DC_PLAN_TEXT="$dc_simctl_unavailable_reason"
+    return 1
+  fi
+  if [[ "$dc_simctl_verified" -eq 1 ]]; then
+    return 0
+  fi
   if ! command -v xcrun >/dev/null 2>&1; then
-    DC_PLAN_TEXT="Xcode's command line tools are not installed"
+    dc_simctl_unavailable_reason="Xcode's command line tools are not installed"
+    DC_PLAN_TEXT="$dc_simctl_unavailable_reason"
     return 1
   fi
   dc_query "find simctl" xcrun --find simctl || status=$?
   if [[ "$status" -ne 0 ]]; then
-    DC_PLAN_TEXT="Xcode's simctl is not installed"
+    dc_simctl_unavailable_reason="Xcode's simctl is not installed"
+    DC_PLAN_TEXT="$dc_simctl_unavailable_reason"
     return 1
+  fi
+  if command -v xcodebuild >/dev/null 2>&1; then
+    status=0
+    dc_query "check Xcode first launch" xcodebuild -checkFirstLaunchStatus || status=$?
+    if [[ "$status" -ne 0 ]]; then
+      dc_simctl_unavailable_reason="Xcode needs first-launch setup: sudo xcodebuild -runFirstLaunch"
+      DC_PLAN_TEXT="$dc_simctl_unavailable_reason"
+      return 1
+    fi
   fi
   if ! command -v jq >/dev/null 2>&1; then
-    DC_PLAN_TEXT="jq is required to read simctl's list"
+    dc_simctl_unavailable_reason="jq is required to read simctl's list"
+    DC_PLAN_TEXT="$dc_simctl_unavailable_reason"
     return 1
   fi
+  dc_simctl_verified=1
 }
 
 dc_plan_simulators_unavailable() {
@@ -150,7 +173,13 @@ dc_plan_simulators_unavailable() {
   # simctl's "unavailable" search term only matches text, so read the field.
   dc_query "list simulators" xcrun simctl list --json devices || status=$?
   if [[ "$status" -ne 0 ]]; then
-    DC_PLAN_TEXT="simctl could not list its devices"
+    if [[ "$status" -eq 124 ]]; then
+      dc_simctl_unavailable_reason="simctl timed out earlier in this run"
+      DC_PLAN_TEXT="simctl timed out listing its devices"
+    else
+      dc_simctl_unavailable_reason="simctl failed earlier in this run"
+      DC_PLAN_TEXT="simctl could not list its devices"
+    fi
     return 0
   fi
   if ! count="$(jq -e '[.devices[][] | select(.isAvailable == false)] | length' "$dc_output" 2>/dev/null)" \
@@ -191,7 +220,13 @@ dc_plan_simulator_runtimes() {
   dc_simctl_usable || return 0
   dc_query "list simulator runtimes" xcrun simctl runtime list --json || status=$?
   if [[ "$status" -ne 0 ]]; then
-    DC_PLAN_TEXT="simctl could not list its runtimes"
+    if [[ "$status" -eq 124 ]]; then
+      dc_simctl_unavailable_reason="simctl timed out earlier in this run"
+      DC_PLAN_TEXT="simctl timed out listing its runtimes"
+    else
+      dc_simctl_unavailable_reason="simctl failed earlier in this run"
+      DC_PLAN_TEXT="simctl could not list its runtimes"
+    fi
     return 0
   fi
   dc_tidy_runtimes="$dc_work/runtimes.tsv"

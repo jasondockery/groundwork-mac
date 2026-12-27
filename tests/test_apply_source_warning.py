@@ -250,12 +250,34 @@ class Fixture(unittest.TestCase):
         self.assertEqual(shown.returncode, 0, shown.stderr)
         self.assertEqual(shown.stdout.splitlines(), [os.path.realpath(repo), os.path.realpath(repo)])
 
-    def test_behind_origin_main_names_the_count(self):
+    def test_clean_main_behind_origin_main_is_silent(self):
         repo = self._repo(extra_on_origin=40)
+        result = self._helper(repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        summary = self._helper(repo, "--summary")
+        self.assertEqual(summary.returncode, 0, summary.stderr)
+        self.assertEqual(summary.stdout, "")
+
+    def test_diverged_main_warns_and_names_the_count(self):
+        repo = self._repo(extra_on_origin=40)
+        self._commit(repo, "local unpushed commit on main")
         result = self._helper(repo)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("from branch main", result.stdout)
         self.assertIn("40 commits behind origin/main", result.stdout)
+        summary = self._helper(repo, "--summary")
+        self.assertEqual(summary.returncode, 0, summary.stderr)
+        self.assertIn("\nApply source\n", summary.stdout)
+        self.assertIn("40 commits behind origin/main", summary.stdout)
+
+    def test_dirty_main_behind_origin_main_warns(self):
+        repo = self._repo(extra_on_origin=3, dirty=1)
+        result = self._helper(repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("from branch main", result.stdout)
+        self.assertIn("3 commits behind origin/main", result.stdout)
+        self.assertIn("1 uncommitted file", result.stdout)
 
     def test_dirty_tree_names_the_file_count(self):
         repo = self._repo(dirty=2)
