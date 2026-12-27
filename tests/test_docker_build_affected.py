@@ -155,22 +155,132 @@ class DockerBuildAffectedTests(unittest.TestCase):
             self.assertTrue(should_build, reason)
             self.assertEqual(matched, ["home/café.txt"])
 
-            # Push events: unaffected docs push skips; affected home push builds;
-            # non-ancestor (reversed/rewritten) history fails closed.
-            should_build, reason, matched = self.mod.classify_git_event(
+            # Push events: without verified prior build context, fail closed.
+            should_build, reason, _ = self.mod.classify_git_event(
                 repo=root, event="push", base_sha=base_sha, head_sha=docs_sha
+            )
+            self.assertTrue(should_build, reason)
+            self.assertIn("fail closed", reason)
+
+            # Push events: fake GitHub API where base_sha actually built + smoked
+            # -> unaffected docs push skips.
+            def fake_api_base_built(url: str, _token: str) -> dict:
+                if "/workflows/" in url:
+                    return {"workflow_runs": [{"id": 101, "head_sha": base_sha}]}
+                return {
+                    "jobs": [
+                        {
+                            "name": "docker-build",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "steps": [
+                                {"name": "Build amd64 image", "status": "completed", "conclusion": "success"},
+                                {
+                                    "name": "Smoke test and dispose exact image ID",
+                                    "status": "completed",
+                                    "conclusion": "success",
+                                },
+                            ],
+                        }
+                    ]
+                }
+
+            should_build, reason, matched = self.mod.classify_git_event(
+                repo=root,
+                event="push",
+                base_sha=base_sha,
+                head_sha=docs_sha,
+                github_repository="jasondockery/groundwork-mac",
+                branch="main",
+                github_token="test-token",
+                api_get=fake_api_base_built,
             )
             self.assertFalse(should_build, reason)
             self.assertEqual(matched, [])
+            self.assertIn(base_sha[:7], reason)
 
-            should_build, reason, matched = self.mod.classify_git_event(
-                repo=root, event="push", base_sha=docs_sha, head_sha=home_sha
-            )
-            self.assertTrue(should_build, reason)
-            self.assertEqual(matched, ["home/file.txt"])
+            # Push events: a skipped docker-build run does NOT count as proof
+            # that the image was built (must fail closed).
+            def fake_api_only_skipped(url: str, _token: str) -> dict:
+                if "/workflows/" in url:
+                    return {"workflow_runs": [{"id": 102, "head_sha": base_sha}]}
+                return {
+                    "jobs": [
+                        {
+                            "name": "docker-build",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "steps": [
+                                {"name": "Build amd64 image", "status": "completed", "conclusion": "skipped"},
+                                {
+                                    "name": "Smoke test and dispose exact image ID",
+                                    "status": "completed",
+                                    "conclusion": "skipped",
+                                },
+                            ],
+                        }
+                    ]
+                }
 
             should_build, reason, _ = self.mod.classify_git_event(
-                repo=root, event="push", base_sha=home_sha, head_sha=base_sha
+                repo=root,
+                event="push",
+                base_sha=base_sha,
+                head_sha=docs_sha,
+                github_repository="jasondockery/groundwork-mac",
+                branch="main",
+                github_token="test-token",
+                api_get=fake_api_only_skipped,
+            )
+            self.assertTrue(should_build, reason)
+            self.assertIn("non-skipped", reason)
+
+            # Push events: if home_sha failed (or never completed) and a later
+            # docs-only push lands on top of home_sha, diffing against the last
+            # verified build (base_sha) catches home_sha's image change!
+            (root / "AGENTS.md").write_text("docs after failed home\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "commit", "-qam", "docs after home"], check=True)
+            docs_after_home_sha = subprocess.check_output(
+                ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            should_build, reason, matched = self.mod.classify_git_event(
+                repo=root,
+                event="push",
+                base_sha=home_sha,
+                head_sha=docs_after_home_sha,
+                github_repository="jasondockery/groundwork-mac",
+                branch="main",
+                github_token="test-token",
+                api_get=fake_api_base_built,
+            )
+            self.assertTrue(should_build, reason)
+            self.assertIn("home/file.txt", matched)
+
+            # Push events: API failure fails closed.
+            def fake_api_error(_url: str, _token: str) -> dict:
+                raise OSError("network down")
+
+            should_build, reason, _ = self.mod.classify_git_event(
+                repo=root,
+                event="push",
+                base_sha=base_sha,
+                head_sha=docs_sha,
+                github_repository="jasondockery/groundwork-mac",
+                branch="main",
+                github_token="test-token",
+                api_get=fake_api_error,
+            )
+            self.assertTrue(should_build, reason)
+            self.assertIn("fail closed", reason)
+
+            # Push events: non-ancestor (reversed/rewritten) history fails closed.
+            should_build, reason, _ = self.mod.classify_git_event(
+                repo=root,
+                event="push",
+                base_sha=home_sha,
+                head_sha=base_sha,
+                verified_base_sha=base_sha,
             )
             self.assertTrue(should_build, reason)
             self.assertIn("not an ancestor", reason)
