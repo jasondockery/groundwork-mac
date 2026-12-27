@@ -4,13 +4,27 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import pathlib
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Callable
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+WORKFLOW_FILENAME = "ci.yml"
+DOCKER_BUILD_JOB_NAME = "docker-build"
+REQUIRED_BUILD_STEPS = frozenset(
+    {
+        "Build amd64 image",
+        "Smoke test and dispose exact image ID",
+    }
+)
 
 EXACT_IMAGE_INPUTS = frozenset(
     {
@@ -57,19 +71,173 @@ def classify_paths(paths: list[str]) -> tuple[bool, list[str]]:
     return (bool(matched), matched)
 
 
+def is_git_ancestor(repo: pathlib.Path, ancestor_sha: str, head_sha: str) -> tuple[bool, str]:
+    try:
+        ancestor = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "merge-base",
+                "--is-ancestor",
+                ancestor_sha,
+                head_sha,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, f"git merge-base failed ({exc.__class__.__name__}; fail closed)"
+    if ancestor.returncode != 0:
+        return False, "base SHA is not an ancestor of head SHA (fail closed)"
+    return True, ""
+
+
+def _github_api_get(url: str, token: str) -> dict:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "groundwork-check-docker-build-affected",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def docker_build_job_actually_built(jobs: list[dict]) -> bool:
+    """Return True only when docker-build succeeded and actually ran build + smoke."""
+    for job in jobs:
+        if job.get("name") != DOCKER_BUILD_JOB_NAME:
+            continue
+        if job.get("status") != "completed" or job.get("conclusion") != "success":
+            return False
+        steps = job.get("steps")
+        if not isinstance(steps, list):
+            return False
+        passed_steps = {
+            step.get("name")
+            for step in steps
+            if isinstance(step, dict)
+            and step.get("status") == "completed"
+            and step.get("conclusion") == "success"
+        }
+        return REQUIRED_BUILD_STEPS.issubset(passed_steps)
+    return False
+
+
+def find_verified_push_base(
+    *,
+    repo: pathlib.Path,
+    head_sha: str,
+    github_repository: str,
+    branch: str,
+    token: str,
+    api_base: str = "https://api.github.com",
+    api_get: Callable[[str, str], dict] = _github_api_get,
+) -> tuple[str | None, str]:
+    """Find the newest ancestor commit on `branch` whose docker-build actually built and passed."""
+    if not github_repository or not branch or not token:
+        return None, "missing GitHub API context to verify prior docker-build (fail closed)"
+    if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", github_repository):
+        return None, "malformed GitHub repository name (fail closed)"
+    query = urllib.parse.urlencode(
+        {
+            "branch": branch,
+            "event": "push",
+            "status": "success",
+            "per_page": 20,
+        }
+    )
+    runs_url = f"{api_base.rstrip('/')}/repos/{github_repository}/actions/workflows/{WORKFLOW_FILENAME}/runs?{query}"
+    try:
+        runs_payload = api_get(runs_url, token)
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        return None, f"failed to query prior workflow runs ({exc.__class__.__name__}; fail closed)"
+    runs = runs_payload.get("workflow_runs")
+    if not isinstance(runs, list):
+        return None, "malformed workflow runs response (fail closed)"
+
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        candidate_sha = str(run.get("head_sha") or "")
+        run_id = run.get("id")
+        if not candidate_sha or not SHA_RE.fullmatch(candidate_sha):
+            continue
+        if candidate_sha.lower() == head_sha.lower() or not isinstance(run_id, int):
+            continue
+        ok_ancestor, _ = is_git_ancestor(repo, candidate_sha, head_sha)
+        if not ok_ancestor:
+            continue
+        jobs_url = f"{api_base.rstrip('/')}/repos/{github_repository}/actions/runs/{run_id}/jobs?per_page=50"
+        try:
+            jobs_payload = api_get(jobs_url, token)
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            return None, f"failed to query jobs for run {run_id} ({exc.__class__.__name__}; fail closed)"
+        jobs = jobs_payload.get("jobs")
+        if not isinstance(jobs, list):
+            continue
+        if docker_build_job_actually_built(jobs):
+            return candidate_sha, ""
+    return None, "no recent ancestor with a completed, non-skipped passing docker-build (fail closed)"
+
+
 def classify_git_event(
     *,
     repo: pathlib.Path,
     event: str,
     base_sha: str,
     head_sha: str,
+    verified_base_sha: str = "",
+    github_repository: str = "",
+    branch: str = "",
+    github_token: str = "",
+    api_base: str = "https://api.github.com",
+    api_get: Callable[[str, str], dict] = _github_api_get,
 ) -> tuple[bool, str, list[str]]:
-    if event != "pull_request":
+    if event not in {"pull_request", "push"}:
         return True, f"event {event or 'unknown'} always builds the image", []
-    if not base_sha or not head_sha:
-        return True, "missing pull_request base or head SHA (fail closed)", []
-    if not SHA_RE.fullmatch(base_sha) or not SHA_RE.fullmatch(head_sha):
-        return True, "malformed pull_request base or head SHA (fail closed)", []
+    if not head_sha or not SHA_RE.fullmatch(head_sha):
+        return True, f"missing or malformed {event} head SHA (fail closed)", []
+    if event == "push":
+        if not base_sha or not SHA_RE.fullmatch(base_sha):
+            return True, "missing or malformed push base SHA (fail closed)", []
+        if set(base_sha) == {"0"}:
+            return True, "initial push has no prior commit (fail closed)", []
+        ok_before, before_err = is_git_ancestor(repo, base_sha, head_sha)
+        if not ok_before:
+            return True, f"push {before_err}", []
+        effective_base = verified_base_sha
+        if effective_base:
+            if not SHA_RE.fullmatch(effective_base):
+                return True, "malformed verified push base SHA (fail closed)", []
+            ok_verified, verified_err = is_git_ancestor(repo, effective_base, head_sha)
+            if not ok_verified:
+                return True, f"verified push {verified_err}", []
+        else:
+            found_base, lookup_err = find_verified_push_base(
+                repo=repo,
+                head_sha=head_sha,
+                github_repository=github_repository,
+                branch=branch,
+                token=github_token,
+                api_base=api_base,
+                api_get=api_get,
+            )
+            if not found_base:
+                return True, lookup_err, []
+            effective_base = found_base
+        diff_range = f"{effective_base}..{head_sha}"
+    else:
+        if not base_sha or not SHA_RE.fullmatch(base_sha):
+            return True, "missing or malformed pull_request base SHA (fail closed)", []
+        effective_base = base_sha
+        diff_range = f"{base_sha}...{head_sha}"
     try:
         result = subprocess.run(
             [
@@ -82,7 +250,7 @@ def classify_git_event(
                 "--name-only",
                 "--no-renames",
                 "-z",
-                f"{base_sha}...{head_sha}",
+                diff_range,
             ],
             capture_output=True,
             text=True,
@@ -100,6 +268,12 @@ def classify_git_event(
         if len(matched) > 5:
             preview += f" (+{len(matched) - 5} more)"
         return True, f"image inputs changed: {preview}", matched
+    if event == "push":
+        return (
+            False,
+            f"no image inputs changed since verified build {effective_base[:7]} across {len(changed)} changed file(s)",
+            [],
+        )
     return False, f"no image inputs changed across {len(changed)} changed file(s)", []
 
 
@@ -152,9 +326,23 @@ def run_static_check(repo: pathlib.Path) -> list[str]:
     from_lines = [line.strip() for line in lines if re.match(r"^\s*FROM\s+", line, flags=re.IGNORECASE)]
     if not from_lines:
         errors.append("Dockerfile contains no FROM instruction")
+    seen_stages: set[str] = set()
     for from_line in from_lines:
-        if not re.search(r"@sha256:[0-9a-f]{64}(\s+AS\s+\S+)?$", from_line, flags=re.IGNORECASE):
+        match = re.match(
+            r"^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?$",
+            from_line,
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            errors.append(f"Dockerfile FROM instruction could not be parsed: {from_line}")
+            continue
+        image_ref, stage_name = match.group(1), match.group(2)
+        if image_ref.lower() not in seen_stages and not re.search(
+            r"@sha256:[0-9a-f]{64}$", image_ref, flags=re.IGNORECASE
+        ):
             errors.append(f"Dockerfile FROM instruction is not digest-pinned: {from_line}")
+        if stage_name:
+            seen_stages.add(stage_name.lower())
 
     copy_sources = extract_copy_sources(text)
     if not copy_sources:
@@ -195,6 +383,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--event", default="")
     parser.add_argument("--base-sha", default="")
     parser.add_argument("--head-sha", default="")
+    parser.add_argument("--verified-base-sha", default="")
+    parser.add_argument("--github-repository", default="")
+    parser.add_argument("--branch", default="")
     parser.add_argument("--changed-file", action="append", default=None)
     parser.add_argument("--github-output", default="")
     parser.add_argument("--static-check", action="store_true")
@@ -226,6 +417,10 @@ def main() -> int:
             event=args.event,
             base_sha=args.base_sha,
             head_sha=args.head_sha,
+            verified_base_sha=args.verified_base_sha,
+            github_repository=args.github_repository or os.environ.get("GITHUB_REPOSITORY", ""),
+            branch=args.branch or os.environ.get("GITHUB_REF_NAME", ""),
+            github_token=os.environ.get("GITHUB_TOKEN", ""),
         )
 
     value = "true" if should_build else "false"

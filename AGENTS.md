@@ -67,8 +67,9 @@ Load the matching skill under `skills/` before the first edit in its area:
 
 ## Verification, hooks, and releases
 - Blocking PR CI budget: ~5 min (`ci-gate` 300s target). `docker-build` uses
-  affected-input selection on PRs (always building on `main`, `workflow_dispatch`,
-  or image-input changes).
+  affected-input selection on PRs and `main` pushes (failing closed on
+  inconclusive diffs and always building on `workflow_dispatch` or image-input
+  changes).
 - Run one final-proof path: `scripts/validate-groundwork --suite static` plus
   affected named suites, or syntax preflight + `full` for cross-cutting changes.
   Order: index, commit, proof, push. Templates are proven only on rendered output.

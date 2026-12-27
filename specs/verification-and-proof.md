@@ -95,8 +95,14 @@ post-merge or scheduled tiers (`Full validation`). Never raise a workflow's
 `timeout-minutes` to absorb test growth — `timeout-minutes` is a hang guard,
 not a performance budget. On pull requests, `docker-build` builds and smokes
 the image whenever any image input changes (failing closed on inconclusive
-diffs) and runs a fast Dockerfile static check otherwise; `main` pushes and
-manual dispatches always build the image.
+diffs) and runs a fast Dockerfile static check otherwise. On `main` pushes, it
+skips only when no image inputs changed since the most recent `main` ancestor
+whose `docker-build` actually built, smoked, and passed (failing closed if no
+verified non-skipped build ancestor can be proven); manual `workflow_dispatch`
+runs always build the image. On `main`, BuildKit exports only the stable `base`
+stage to the GHA cache after `Build amd64 image` succeeds so frequently
+invalidated `chezmoi apply` layers do not spend minutes uploading
+multi-gigabyte blobs or evicting base layers from the 10 GB cache quota.
 
 Advisory suite targets: `static` 55s, `update` 90s, `docker` 75s,
 `platform-macos` 15s, `full` 270s. Treat the first five representative

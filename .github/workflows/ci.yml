@@ -14,12 +14,12 @@ on:
 permissions:
   contents: read
 
-# Superseded pull-request pushes are cancelled; main is not. A landed commit
-# must keep its own exact-SHA proof, and cancelling main would let two quick
-# pushes leave the first commit with no receipt at all — the thing the release
-# gate and the reusable-proof contract both depend on.
+# Superseded pull-request pushes are cancelled; main and manual dispatches
+# are not. Using a per-SHA concurrency group on non-PR events prevents GitHub
+# Actions from dropping a queued pending main run when two pushes arrive behind
+# an active build, so every landed commit keeps its own exact-SHA proof.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ${{ github.event_name == 'pull_request' && format('ci-{0}', github.ref) || format('ci-{0}-{1}', github.ref, github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -522,6 +522,9 @@ jobs:
     name: docker-build
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    permissions:
+      actions: read # Push classification verifies a prior passing docker-build run before skipping.
+      contents: read
     steps:
       - name: Record job start
         id: job-start
@@ -538,14 +541,19 @@ jobs:
         id: classify
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           started="$(date +%s)"
           python3 -B scripts/check-docker-build-affected \
             --event "$EVENT_NAME" \
             --base-sha "$BASE_SHA" \
             --head-sha "$HEAD_SHA" \
+            --github-repository "$GITHUB_REPOSITORY" \
+            --branch "$GITHUB_REF_NAME" \
             --github-output "$GITHUB_OUTPUT"
           echo "seconds=$(( $(date +%s) - started ))" >>"$GITHUB_OUTPUT"
 
@@ -566,6 +574,13 @@ jobs:
         id: buildkit
         if: ${{ steps.classify.outputs.should_build != 'false' }}
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # ubuntu-26.04 runs Docker Engine with the containerd image store
+          # (io.containerd.snapshotter.v1), so the native docker driver supports
+          # GHA cache import/export and exports directly into the local image
+          # store (with compression=uncompressed,unpack=true below, ~43s vs
+          # 84-115s for docker-container OCI tarball transfer + `docker load`).
+          driver: docker
 
       - name: Record BuildKit setup timing
         id: buildkit-time
@@ -595,23 +610,39 @@ jobs:
           context: .
           platforms: linux/amd64
           push: false
-          # Same load into the local Docker daemon as `load: true`, but without
-          # gzip-compressing the freshly built layers just to decompress them
-          # again in `docker load`. Main run 41177290877 spent 187s of its
-          # 255s image export compressing layers (#17).
-          outputs: type=docker,compression=uncompressed
+          # Export directly into the containerd image store without gzip-compressing
+          # layers just to unpack them immediately (plain `load: true` spent 109.5s
+          # gzip-compressing layers in PR #205 run 52047602716).
+          outputs: type=image,compression=uncompressed,unpack=true
           tags: groundwork/scratch:ci-${{ github.run_id }}-${{ github.run_attempt }}
           labels: |
             dev.roost.ephemeral=true
             dev.roost.built=${{ steps.scratch.outputs.built }}
           cache-from: type=gha
-          # PRs read the default-branch cache; exporting each PR's full image
-          # duplicated minutes of transfer without seeding later PR builds.
-          # Because `outputs` above disables compression for the local
-          # `docker load`, force zstd compression on the cache export so
-          # BuildKit does not upload multi-gigabyte uncompressed blobs that
-          # blow past the 10 GB GHA cache quota and evict base layers (#17).
-          cache-to: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && 'type=gha,mode=max,compression=zstd,force-compression=true' || '' }}
+          secrets: |
+            github_token=${{ github.token }}
+
+      - name: Export base layer cache
+        id: base-cache
+        continue-on-error: true
+        if: ${{ steps.classify.outputs.should_build != 'false' && steps.image-build.outcome == 'success' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          DOCKER_BUILD_SUMMARY: "false"
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          context: .
+          target: base
+          platforms: linux/amd64
+          push: false
+          load: false
+          cache-from: type=gha
+          # Run after `Build amd64 image` succeeds so a genuine base-stage build
+          # error always fails the job immediately and `base` is already warm
+          # locally; continue-on-error keeps only transient cache upload errors
+          # non-fatal. Exporting only `base` with zstd avoids the ~386s / 4.6 GB
+          # `chezmoi apply` upload that missed on every home/ PR.
+          cache-to: type=gha,mode=max,compression=zstd,force-compression=true
           secrets: |
             github_token=${{ github.token }}
 
@@ -638,6 +669,7 @@ jobs:
         if: ${{ always() }}
         env:
           JOB_STARTED_EPOCH: ${{ steps.job-start.outputs.epoch }}
+          EVENT_NAME: ${{ github.event_name }}
           CLASSIFY_OUTCOME: ${{ steps.classify.outcome }}
           CLASSIFY_SECONDS: ${{ steps.classify.outputs.seconds }}
           SHOULD_BUILD: ${{ steps.classify.outputs.should_build }}
@@ -648,6 +680,7 @@ jobs:
           BUILDKIT_SECONDS: ${{ steps.buildkit-time.outputs.seconds }}
           BUILD_OUTCOME: ${{ steps.image-build.outcome }}
           BUILD_SECONDS: ${{ steps.build-time.outputs.seconds }}
+          BASE_CACHE_OUTCOME: ${{ steps.base-cache.outcome }}
           SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
           SMOKE_SECONDS: ${{ steps.smoke.outputs.seconds }}
           IMAGE_DIGEST: ${{ steps.image-build.outputs.digest }}
@@ -673,12 +706,18 @@ jobs:
             } >"$RUNNER_TEMP/docker-build-phases.tsv"
             result=passed
             [ "$STATIC_OUTCOME" = success ] || result=failed
+            if [ "$EVENT_NAME" = pull_request ]; then
+              skip_scope="skipped on unaffected PR"
+              receipt_scope="verify unaffected PR skips image build safely and passes Dockerfile static check"
+            else
+              skip_scope="skipped on unaffected ${EVENT_NAME:-push}"
+              receipt_scope="verify unaffected ${EVENT_NAME:-push} skips image build safely and passes Dockerfile static check"
+            fi
             {
-              printf 'Build scope\tskipped on unaffected PR\n'
+              printf 'Build scope\t%s\n' "$skip_scope"
               printf 'Classification\t%s\n' "${CLASSIFY_REASON:-no image inputs changed}"
               printf 'Dockerfile static check\t%s\n' "$static_result"
             } >"$RUNNER_TEMP/docker-build-facts.tsv"
-            receipt_scope="verify unaffected PR skips image build safely and passes Dockerfile static check"
             receipt_proof_type="affected-input classification and Dockerfile static check"
             receipt_cache_state="not-applicable"
           else
@@ -713,7 +752,8 @@ jobs:
             {
               printf 'Target platform\tlinux/amd64\n'
               printf 'Classification\t%s\n' "${CLASSIFY_REASON:-always build}"
-              printf 'GHA cache\timport and export configured; exact reuse remains in the action log\n'
+              printf 'GHA cache\tbase-stage import configured; default branch exports base stage only\n'
+              printf 'Base cache export\t%s\n' "${BASE_CACHE_OUTCOME:-skipped}"
               printf 'Image digest\t%s\n' "${IMAGE_DIGEST:-unavailable}"
               printf 'Image ID\t%s\n' "${IMAGE_ID:-unavailable}"
               printf 'Exact-ID cleanup\t%s\n' "$cleanup_proof"

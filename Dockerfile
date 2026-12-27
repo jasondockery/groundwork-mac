@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.29@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
-FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS base
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV LANG=en_US.UTF-8
@@ -48,6 +48,11 @@ RUN sh -c "$(curl -fsSL https://get.chezmoi.io)" -- -b /home/$USER/.local/bin
 # 175s. The install-headless-tools layer above was already cached.
 COPY --chown=$USER:$USER .chezmoiroot /opt/groundwork/.chezmoiroot
 COPY --chown=$USER:$USER .chezmoiversion /opt/groundwork/.chezmoiversion
+
+# Keep the frequently invalidated chezmoi-apply stage separate from `base` so
+# CI exports only the stable ~1 GB base layers to the GHA cache instead of
+# uploading a multi-gigabyte apply layer on every main merge under home/.
+FROM base AS final
 COPY --chown=$USER:$USER home /opt/groundwork/home
 COPY --chown=$USER:$USER docker/chezmoi.headless.toml /home/$USER/.config/chezmoi/chezmoi.toml
 # The run_after hooks resolve GitHub releases; CI passes its token as a BuildKit
