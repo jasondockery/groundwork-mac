@@ -38,8 +38,8 @@
       "lastmod": "2026-08-11"
     },
     "commands.html": {
-      "sha256": "0372336850150f0b5c57bcf58d72d9330b1933ef5b8fca9544469ac48301d656",
-      "lastmod": "2026-12-26"
+      "sha256": "039cd47085fea44c62ef0bca2f40a4e9c59f88b54814294c097622543cb3f3dc",
+      "lastmod": "2026-12-27"
     },
     "customizing.html": {
       "sha256": "ed691941b692309e1627715fd9e6a85245f6b21a835af5ea7b15454f4beb6ff1",
@@ -130,8 +130,8 @@
       "lastmod": "2026-10-18"
     },
     "macos.html": {
-      "sha256": "e01b94d106187cac7176c9de7dacdbab1987a081bd4d3a9981de58cc303ac22f",
-      "lastmod": "2026-12-06"
+      "sha256": "bfebaf0b44bdecad4f25597d946065527a16e1d278ca7afe73b9ab1edfeccda9",
+      "lastmod": "2026-12-27"
     },
     "neovim.html": {
       "sha256": "d9f8147723522dae0593d3f6b5abc8195d48339449031f35001f1f2bd880257f",
@@ -146,8 +146,8 @@
       "lastmod": "2026-08-13"
     },
     "platforms.html": {
-      "sha256": "22bde94a053eb5e5e54a382229de0e2df4bb6a1f3429b4e6a86df318f217e499",
-      "lastmod": "2026-12-26"
+      "sha256": "806ebb058d6470e1c02882aa73213288b3df9b5afd6609da25beaa961dfa9834",
+      "lastmod": "2026-12-27"
     },
     "practice.html": {
       "sha256": "330e9047297bf56d01a03613ad14dc38102e7b8b8700c88aa9528eb1c05eaff4",
@@ -162,8 +162,8 @@
       "lastmod": "2026-12-06"
     },
     "setup.html": {
-      "sha256": "031ba35bba00ef9bd2772ecf205ada13efe60c2b1a7007f82aa6e0a8637f8a62",
-      "lastmod": "2026-12-25"
+      "sha256": "9bbe986e00e56665bf6a136e6ab9120cae60863de88101b31c6894f1e9a07d05",
+      "lastmod": "2026-12-27"
     },
     "shell.html": {
       "sha256": "d669a6b8f4d3a912aa844c0b28710698a19ae3fd10ac1821ca0610e74defe83e",
