@@ -406,11 +406,20 @@ class TimeoutProcessGroupTeardownTests(unittest.TestCase):
             deadline = time.monotonic() + 8.0
             while proc.poll() is None and time.monotonic() < deadline:
                 ready, _, _ = select.select([master_fd], [], [], 0.1)
-                if ready:
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    # Linux returns EIO once the last slave FD closes, which can
+                    # happen before the exiting driver is reapable; keep waiting.
+                    chunk = b""
+                if not chunk:
                     try:
-                        os.read(master_fd, 4096)
-                    except OSError:
-                        break
+                        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+                    except subprocess.TimeoutExpired:
+                        pass
+                    break
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=5)
