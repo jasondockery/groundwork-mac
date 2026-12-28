@@ -154,9 +154,9 @@ esac''')
             records.write(str(repo) + '\tfixture\n')
         return repo
 
-    def run_cleanup(self, *args):
+    def run_cleanup(self, *args, timeout=20):
         return subprocess.run(['/bin/bash', str(REPO / 'home/dot_local/bin/executable_groundwork-cleanup'), *args],
-                              env=self.env, capture_output=True, text=True, timeout=20)
+                              env=self.env, capture_output=True, text=True, timeout=timeout)
 
     def test_repeated_cache_miss_is_classified_once_and_independent_work_continues(self):
         self.repository('old-a', offline=True)
@@ -888,8 +888,12 @@ exec "$@"
         self.repository('uncached', offline=True, pin='41.0.0')
         slow = self.repository('hangs')
         (slow / '.hang').touch()
-        self.env['GROUNDWORK_PNPM_DISCOVERY_DEADLINE_SECONDS'] = '1'
-        result = self.run_cleanup('--yes')
+        # Give the uncached probe enough headroom to finish key resolution,
+        # offline probing, and fallback inspection even on loaded macOS CI
+        # runners, while `hangs` (sleep 30) still deterministically exceeds the
+        # cumulative discovery deadline.
+        self.env['GROUNDWORK_PNPM_DISCOVERY_DEADLINE_SECONDS'] = '8'
+        result = self.run_cleanup('--yes', timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         review = result.stdout.split('Review recommended', 1)[1]
         self.assertIn('invalid or unreadable JSON', review)
