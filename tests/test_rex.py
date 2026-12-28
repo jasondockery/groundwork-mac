@@ -222,6 +222,15 @@ class RexTests(unittest.TestCase):
             calls_log = root / "calls.log"
             make_executable(lin_bin / "uname", "#!/usr/bin/env bash\necho Linux\n")
             make_executable(
+                lin_bin / "timeout",
+                f"""#!/usr/bin/env bash
+set -euo pipefail
+printf 'timeout %s\\n' "$*" >>"{calls_log}"
+shift 2
+exec "$@"
+""",
+            )
+            make_executable(
                 lin_bin / "curl",
                 f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -266,7 +275,9 @@ EOS
             self.assertTrue((lin_home / ".local/bin/rex").is_file())
             log_text = calls_log.read_text(encoding="utf-8")
             self.assertIn("curl https://pkgs.superlogical.com/rex/install.sh", log_text)
+            self.assertIn("timeout --kill-after=5s 300 sh ", log_text)
             self.assertIn("installer --user", log_text)
+            self.assertIn(f"timeout --kill-after=5s 15 {lin_home / '.local/bin/rex'} version", log_text)
 
             # 4. Subsequent normal apply is a no-op.
             calls_log.write_text("", encoding="utf-8")
@@ -303,6 +314,25 @@ EOS
             )
             self.assertNotEqual(bad_res.returncode, 0)
             self.assertIn("Preserving unusable", bad_res.stderr)
+
+            # 7. Linux without GNU timeout on PATH fails explicitly before curl.
+            no_timeout_home = root / "no-timeout-home"
+            no_timeout_home.mkdir()
+            no_timeout_bin = root / "no-timeout-bin"
+            make_executable(no_timeout_bin / "uname", "#!/bin/bash\necho Linux\n")
+            make_executable(no_timeout_bin / "curl", "#!/bin/bash\nexit 99\n")
+            no_timeout_res = subprocess.run(
+                ["/bin/bash", str(hook_path)],
+                env={
+                    "HOME": str(no_timeout_home),
+                    "PATH": f"{no_timeout_home / '.local/bin'}:{no_timeout_bin}",
+                },
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(no_timeout_res.returncode, 0)
+            self.assertIn("GNU timeout is required for the Rex installer.", no_timeout_res.stderr)
 
     def test_doctor_rex_section_is_read_only_and_accurate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
