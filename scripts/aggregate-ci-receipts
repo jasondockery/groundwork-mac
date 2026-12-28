@@ -1,5 +1,17 @@
 #!/usr/bin/env python3
-"""Validate exact-run CI job receipts and publish one aggregate gate receipt."""
+"""Validate exact-run CI job receipts and publish one aggregate gate receipt.
+
+Receipts are bound to one workflow run (``runId``) and one commit, not to one
+run attempt. GitHub's "Re-run failed jobs" keeps the artifacts of every job it
+did not re-run, so attempt N of a run legitimately proves some lanes with
+receipts uploaded by an earlier attempt of that same run. For each lane the
+gate selects the receipt from the latest attempt at or before the current one
+and then validates it as strictly as ever: it must be the lane's newest
+receipt, must have passed, must name this run's repository, workflow, event,
+ref, tested SHA and head SHA, and every selected receipt must agree on one
+source-tree fingerprint. A lane with no receipt at or before this attempt, a
+newest receipt that failed, or any identity mismatch still fails the gate.
+"""
 
 from __future__ import annotations
 
@@ -10,6 +22,7 @@ import json
 import os
 import pathlib
 import platform as host_platform
+import re
 import sys
 import time
 
@@ -156,35 +169,73 @@ def main() -> int:
             raise ReceiptError("needs JSON must be an object")
 
         errors: list[str] = []
-        incomplete_current_attempt = False
         if arguments.download_outcome != "success":
             errors.append("receipt download did not succeed")
+        expected_run_id = int(os.environ["GITHUB_RUN_ID"])
+        expected_attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+        if expected_attempt < 1:
+            raise ReceiptError("GITHUB_RUN_ATTEMPT must be a positive integer")
+        expected_tested = os.environ["GITHUB_SHA"]
+        expected_head = os.environ.get("GROUNDWORK_HEAD_SHA") or expected_tested
+        # Artifacts are downloaded one directory per artifact so receipts from
+        # different attempts of the same lane cannot overwrite each other. The
+        # artifact name carries the attempt that uploaded it; when present it
+        # must agree with the attempt recorded inside the receipt.
+        artifact_attempt_pattern = re.compile(rf"-{expected_run_id}-([0-9]+)$")
         receipt_directory = pathlib.Path(arguments.receipt_directory)
-        receipts: dict[str, dict] = {}
-        for name in glob.glob(str(receipt_directory / "groundwork-job-*.json")):
+        candidates: dict[str, dict[int, list[dict]]] = {}
+        for name in sorted(
+            glob.glob(str(receipt_directory / "**" / "groundwork-job-*.json"), recursive=True)
+        ):
             path = pathlib.Path(name)
+            label = path.relative_to(receipt_directory).as_posix()
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 receipt = validate_receipt(raw, expected_kind="ci-job")
             except (OSError, json.JSONDecodeError, ReceiptError) as error:
-                errors.append(f"invalid receipt {path.name}: {error}")
+                errors.append(f"invalid receipt {label}: {error}")
                 continue
             job = receipt["job"]
             if job not in expected:
                 errors.append(f"unexpected receipt job: {job}")
-            elif job in receipts:
-                errors.append(f"duplicate receipt for {job}")
-            else:
-                receipts[job] = receipt
+                continue
+            attempt = receipt.get("runAttempt")
+            if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
+                errors.append(f"{job} receipt {label} has no valid runAttempt")
+                continue
+            if receipt.get("runId") != expected_run_id:
+                errors.append(f"{job} receipt {label} runId does not match this run")
+                continue
+            if attempt > expected_attempt:
+                errors.append(
+                    f"{job} receipt {label} claims attempt {attempt}, "
+                    f"after this attempt {expected_attempt}"
+                )
+                continue
+            if path.parent != receipt_directory:
+                artifact_match = artifact_attempt_pattern.search(path.parent.name)
+                if artifact_match and int(artifact_match.group(1)) != attempt:
+                    errors.append(
+                        f"{job} receipt {label} records attempt {attempt} "
+                        f"but was uploaded as attempt {artifact_match.group(1)}"
+                    )
+                    continue
+            candidates.setdefault(job, {}).setdefault(attempt, []).append(receipt)
+
+        receipts: dict[str, dict] = {}
+        for job, by_attempt in candidates.items():
+            for attempt, found in sorted(by_attempt.items()):
+                if len(found) > 1:
+                    errors.append(f"duplicate receipt for {job} at attempt {attempt}")
+            # The newest attempt wins, whatever its result: an older passing
+            # receipt can never stand in for a newer one that failed.
+            receipts[job] = by_attempt[max(by_attempt)][0]
 
         now = dt.datetime.now(dt.timezone.utc)
         starts: list[dt.datetime] = []
         finishes: list[dt.datetime] = []
         rows: list[dict] = []
         full_details: dict[str, dict] = {}
-        expected_run_id = int(os.environ["GITHUB_RUN_ID"])
-        expected_attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
-        expected_head = os.environ.get("GROUNDWORK_HEAD_SHA") or os.environ["GITHUB_SHA"]
         for job, lane in expected.items():
             github_result = needs.get(job, {}).get("result", "missing")
             lane_result = GITHUB_RESULTS.get(github_result)
@@ -195,12 +246,14 @@ def main() -> int:
                 errors.append(f"{job} ended as {github_result}")
             receipt = receipts.get(job)
             if receipt is None:
-                errors.append(f"{job} produced no final ci-job receipt")
-                if github_result == "success":
-                    incomplete_current_attempt = True
+                errors.append(
+                    f"{job} produced no final ci-job receipt in run {expected_run_id} "
+                    f"at or before attempt {expected_attempt}"
+                )
                 rows.append({
                     **lane,
                     "result": lane_result,
+                    "receiptRunAttempt": None,
                     "durationSeconds": None,
                     "budgetSeconds": None,
                     "workflowSafetyTimeoutSeconds": None,
@@ -213,18 +266,17 @@ def main() -> int:
                 "repository": os.environ["GITHUB_REPOSITORY"],
                 "workflow": os.environ["GITHUB_WORKFLOW"],
                 "runId": expected_run_id,
-                "runAttempt": expected_attempt,
                 "event": os.environ["GITHUB_EVENT_NAME"],
                 "ref": os.environ["GITHUB_REF"],
-                "testedSha": os.environ["GITHUB_SHA"],
+                "testedSha": expected_tested,
                 "headSha": expected_head,
                 "job": job,
             }
             for field, expected_value in provenance.items():
                 if receipt.get(field) != expected_value:
                     errors.append(f"{job} receipt {field} does not match this run")
-                    if field == "runAttempt" and github_result == "success":
-                        incomplete_current_attempt = True
+            if receipt["source"]["baseHead"] != expected_tested:
+                errors.append(f"{job} receipt source baseHead does not match this run")
             if receipt["result"] != "passed":
                 errors.append(f"{job} receipt result is {receipt['result']}")
             if receipt["source"]["treeChangedDuringValidation"]:
@@ -326,6 +378,7 @@ def main() -> int:
                 {
                     **lane,
                     "result": lane_result,
+                    "receiptRunAttempt": receipt["runAttempt"],
                     "durationSeconds": receipt["body"]["jobDurationSeconds"],
                     "budgetSeconds": receipt["body"]["jobBudgetSeconds"],
                     "workflowSafetyTimeoutSeconds": receipt["body"].get(
@@ -337,12 +390,20 @@ def main() -> int:
                 }
             )
 
-        if expected_attempt > 1 and incomplete_current_attempt:
-            errors.append(
-                "This rerun is missing complete current-attempt receipts. "
-                "Use GitHub Actions Re-run all jobs; Re-run failed jobs cannot "
-                "reproduce attempt-bound receipts."
+        # Every lane checks out the same commit, so every selected receipt --
+        # whichever attempt produced it -- must describe the same source tree.
+        # This is what makes carrying an earlier attempt's receipt forward safe.
+        fingerprints: dict[str, list[str]] = {}
+        for job in expected:
+            receipt = receipts.get(job)
+            if receipt is not None:
+                fingerprints.setdefault(receipt["source"]["treeFingerprint"], []).append(job)
+        if len(fingerprints) > 1:
+            groups = "; ".join(
+                f"{fingerprint[:23]} from {', '.join(jobs)}"
+                for fingerprint, jobs in sorted(fingerprints.items())
             )
+            errors.append(f"selected receipts disagree on treeFingerprint: {groups}")
 
         if arguments.mode == "full" and {"full_linux", "full_macos"}.issubset(full_details):
             linux_checks = {item["name"]: item for item in full_details["full_linux"]["body"]["checks"]}
@@ -426,6 +487,19 @@ def main() -> int:
             f"{suite_target} | "
             f"{seconds_label(row['durationSeconds'])} | "
             f"{seconds_label(row['workflowSafetyTimeoutSeconds'])} | {escape_table(row['proof'])} |"
+        )
+    carried = [
+        f"{row['label']} (attempt {row['receiptRunAttempt']})"
+        for row in rows
+        if row.get("receiptRunAttempt") is not None and row["receiptRunAttempt"] < expected_attempt
+    ]
+    if carried:
+        lines.extend(
+            [
+                "",
+                f"Attempt {expected_attempt} reuses receipts from earlier attempts of this run "
+                f"for the same commit and source tree: {', '.join(carried)}",
+            ]
         )
     lines.extend(
         [

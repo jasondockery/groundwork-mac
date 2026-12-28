@@ -239,7 +239,13 @@ current_check_skip_code=""
 suite_hard_deadline_seconds="$deadline_seconds"
 case "$suite" in
   static)
-    suite_budget_seconds=55
+    # Advisory target sized from complete passing static suites on hosted
+    # 2-vCPU ubuntu-26.04 runners (208s, 224s, 248s observed): ShellCheck and
+    # shfmt over every shell file, the common-setup Docker merge, the settings
+    # editor, and the real-clock deadline tests dominate. The old 55s target
+    # predated most of those checks and marked every normal run "exceeded".
+    # It stays inside the static-linux job budget (300s) with setup included.
+    suite_budget_seconds=270
     suite_scope="lint, docs, rendered profiles, and repository policy"
     proof_type="focused deterministic and rendered-artifact proof"
     exercises_real_clock=false

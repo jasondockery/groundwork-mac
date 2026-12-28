@@ -186,14 +186,20 @@ jobs:
         with:
           persist-credentials: false
 
+      # Every attempt of this run, not only the current one: "Re-run failed
+      # jobs" keeps the artifacts of the jobs it did not re-run, and the
+      # aggregator selects each lane's newest receipt at or before this
+      # attempt (fail-closed on result, SHA, and tree-fingerprint mismatch).
+      # One directory per artifact so attempts of a lane cannot overwrite
+      # each other's identically named receipt files.
       - name: Download full-validation job receipts
         id: receipts
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: groundwork-job-full-*-${{ github.run_id }}-${{ github.run_attempt }}
+          pattern: groundwork-job-full-*-${{ github.run_id }}-*
           path: ${{ runner.temp }}/groundwork-full-receipts
-          merge-multiple: true
+          merge-multiple: false
 
       - name: Publish full-validation receipt
         env:

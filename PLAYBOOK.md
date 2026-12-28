@@ -246,7 +246,7 @@ workflow cleanup guesses from a mutable tag. A passed final job may contain only
 passed authoritative phases.
 
 Suite, job, and workflow budgets are independent advisory measurements. The
-gate rejects missing, duplicated, malformed, stale-SHA, wrong-attempt, failed,
+gate rejects missing, duplicated, malformed, stale-SHA, wrong-run, future-attempt, failed,
 cancelled, timed-out, or unexpectedly skipped evidence, then renders a lane
 table and the observed workflow span after the first required lane started. The
 wording is deliberate: that observation includes later queueing, gate startup,
@@ -254,7 +254,7 @@ and artifact download, and is not a fabricated end-to-end timer. Detailed logs
 remain available without flooding the run page. Receipts become the P50/P95
 telemetry source only after enough exact-run history exists.
 
-The local suite targets are `static` 55s, `update` 90s, `docker` 75s,
+The local suite targets are `static` 270s, `update` 90s, `docker` 75s,
 `platform-macos` 15s, and `full` 270s. Every validator-only policy command has
 a 20-second harness watchdog. Whole-suite deadlines are 540 seconds for
 `static` and `docker`, 840 seconds for `update` and `platform-macos`, and 300
