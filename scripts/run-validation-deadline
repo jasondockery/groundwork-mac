@@ -263,7 +263,7 @@ def other_group_members(
             check=True,
             capture_output=True,
             text=True,
-            timeout=1,
+            timeout=5,
         )
     except (OSError, subprocess.SubprocessError):
         return None
