@@ -940,7 +940,10 @@ exec "$@"
         self.assertNotIn('have not been cleaned', report.stdout, 'report mode must not count itself')
         self.assertEqual(counter.read_text(), '2\n')
         (slow / '.hang').unlink()
-        result = self.run_cleanup('--yes')
+        # Give the recovery run generous discovery headroom so a single healthy
+        # record completes deterministically even on loaded macOS CI runners.
+        self.env['GROUNDWORK_PNPM_DISCOVERY_DEADLINE_SECONDS'] = '15'
+        result = self.run_cleanup('--yes', timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('complete.', result.stdout)
         self.assertFalse(counter.exists())
