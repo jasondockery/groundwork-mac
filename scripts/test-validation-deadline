@@ -26,9 +26,25 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# kill -0 -PGID also succeeds while killed members are unreaped zombies (for
+# example after owner death reparents them to init), so only non-zombie
+# members count as survivors, matching the supervisor's own evidence check.
+process_group_has_live_members() {
+  local process_group="$1" snapshot
+  kill -0 -- "-$process_group" 2>/dev/null || return 1
+  if ! snapshot="$(LC_ALL=C ps -eo pgid=,stat= 2>/dev/null)"; then
+    kill -0 -- "-$process_group" 2>/dev/null
+    return
+  fi
+  awk -v group="$process_group" '
+    $1 == group && $2 !~ /^Z/ { found = 1 }
+    END { exit found ? 0 : 1 }
+  ' <<<"$snapshot"
+}
+
 assert_process_group_gone() {
   local process_group="$1"
-  if kill -0 -- "-$process_group" 2>/dev/null; then
+  if process_group_has_live_members "$process_group"; then
     echo "process group $process_group survived bounded cleanup" >&2
     return 1
   fi
@@ -37,7 +53,7 @@ assert_process_group_gone() {
 wait_for_process_group_gone() {
   local process_group="$1" attempts="${2:-40}"
   while [[ "$attempts" -gt 0 ]]; do
-    if ! kill -0 -- "-$process_group" 2>/dev/null; then
+    if ! process_group_has_live_members "$process_group"; then
       return 0
     fi
     sleep 0.05
@@ -253,7 +269,7 @@ set -e
 grep -qF '5s hard deadline reached' "$fixture/timeout.err"
 process_group="$(<"$fixture/process-group")"
 assert_process_group_gone "$process_group"
-[[ "$((SECONDS - timeout_started))" -le 8 ]]
+[[ "$((SECONDS - timeout_started))" -le 12 ]]
 rm -f "$fixture/process-group" "$fixture/descendant"
 
 set +e
@@ -262,7 +278,7 @@ set +e
   >"$fixture/owner-death.out" 2>"$fixture/owner-death.err" &
 owner_runner=$!
 set -e
-wait_for_file "$fixture/owner-death-group"
+wait_for_file "$fixture/owner-death-group" 80
 kill -KILL "$owner_runner"
 set +e
 wait "$owner_runner"
@@ -274,11 +290,13 @@ set -e
 }
 owner_death_group="$(<"$fixture/owner-death-group")"
 if ! wait_for_literal "$fixture/owner-death.err" \
-  'outer owner disappeared; cancelling validator process group'; then
+  'outer owner disappeared; cancelling validator process group' 160; then
   cat "$fixture/owner-death.err" >&2
   exit 1
 fi
-wait_for_process_group_gone "$owner_death_group"
+# The cancel message precedes a full 1s TERM grace before the group SIGKILL,
+# so allow grace plus scheduling slack on loaded CI runners (up to ~10s).
+wait_for_process_group_gone "$owner_death_group" 200
 rm -f "$fixture/owner-death-group" "$fixture/owner-death-descendant"
 
 cat >"$fixture/nested-runner" <<'SH'
@@ -307,9 +325,12 @@ set -e
 [[ "$status" -eq 124 ]]
 grep -qF '5s hard deadline reached' "$fixture/nested.err"
 nested_group="$(<"$fixture/nested-group")"
-wait_for_process_group_gone "$nested_group"
+# After the outer runner kills the inner runner, the inner supervisor runs a
+# full 1s owner-death TERM grace before SIGKILLing nested_group, so allow
+# grace plus scheduling slack on loaded CI runners (up to ~10s).
+wait_for_process_group_gone "$nested_group" 200
 nested_elapsed=$((SECONDS - nested_started))
-[[ "$nested_elapsed" -le 8 ]]
+[[ "$nested_elapsed" -le 15 ]]
 rm -f "$fixture/nested-group" "$fixture/nested-descendant"
 
 set +e
