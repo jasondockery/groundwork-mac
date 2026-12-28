@@ -150,7 +150,7 @@ outer 300-second process group. The deadline supervisor also owns a private
 control pipe; outer-owner death closes the pipe and triggers bounded TERM/KILL
 cleanup of the complete owned group.
 
-The advisory suite targets are `static` 55s, `update` 90s, `docker` 75s,
+The advisory suite targets are `static` 270s, `update` 90s, `docker` 75s,
 `platform-macos` 15s, and `full` 270s. Use the first five representative
 final-tree receipts to establish the baseline. After that, a regression creates
 a productivity warning and backlog item; it never weakens the checks.

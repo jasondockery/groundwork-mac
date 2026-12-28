@@ -104,7 +104,7 @@ stage to the GHA cache after `Build amd64 image` succeeds so frequently
 invalidated `chezmoi apply` layers do not spend minutes uploading
 multi-gigabyte blobs or evicting base layers from the 10 GB cache quota.
 
-Advisory suite targets: `static` 55s, `update` 90s, `docker` 75s,
+Advisory suite targets: `static` 270s, `update` 90s, `docker` 75s,
 `platform-macos` 15s, `full` 270s. Treat the first five representative
 final-tree runs as advisory baseline evidence; a later regression creates a
 productivity warning and a backlog item, not permission to remove proof.

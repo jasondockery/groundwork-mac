@@ -615,6 +615,239 @@ def assert_full_gate_contract(temporary: pathlib.Path, workspace: pathlib.Path, 
     ), gate["body"]["errors"]
 
 
+# Every required CI lane, as ci.yml declares them to the gate. "Re-run failed
+# jobs" re-runs only some of these; the rest keep the receipts an earlier
+# attempt of the same run uploaded.
+RERUN_JOBS = (
+    "static_linux",
+    "update_contract_linux",
+    "docker_contract_linux",
+    "platform_macos",
+    "docker-build",
+    "workflow-lint",
+    "secret-scan",
+)
+
+
+def attempt_env(workspace: pathlib.Path, sha: str, job: str, attempt: int) -> dict[str, str]:
+    return {**environment(workspace, sha, job), "GITHUB_RUN_ATTEMPT": str(attempt)}
+
+
+def write_attempt_receipt(directory: pathlib.Path, payload: dict, *, artifact_attempt: int | None = None) -> None:
+    """Lay a receipt out exactly as download-artifact does without merge-multiple."""
+    attempt = payload["runAttempt"] if artifact_attempt is None else artifact_attempt
+    artifact = directory / f"groundwork-job-{payload['job']}-{payload['runId']}-{attempt}"
+    artifact.mkdir(parents=True, exist_ok=True)
+    # Raw write: fail-closed fixtures are deliberately inconsistent with the run.
+    (artifact / f"groundwork-job-{payload['job']}.json").write_text(
+        f"{json.dumps(payload)}\n", encoding="utf-8"
+    )
+
+
+def failed_copy(receipt: dict) -> dict:
+    failed = json.loads(json.dumps(receipt))
+    failed["result"] = "failed"
+    failed["body"]["phases"][0]["result"] = "failed"
+    return validate_receipt(failed, expected_kind="ci-job")
+
+
+def invoke_rerun(
+    directory: pathlib.Path,
+    workspace: pathlib.Path,
+    sha: str,
+    output: pathlib.Path,
+    *,
+    attempt: int,
+    needs: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    gate_env = {**attempt_env(workspace, sha, "ci_gate", attempt)}
+    needs_results = {job: "success" for job in RERUN_JOBS}
+    needs_results.update(needs or {})
+    command = [
+        str(AGGREGATOR),
+        "--mode",
+        "ci",
+        "--needs-json",
+        json.dumps({job: {"result": result} for job, result in needs_results.items()}),
+        "--download-outcome",
+        "success",
+        "--receipt-directory",
+        str(directory),
+        "--output",
+        str(output),
+        "--summary",
+        str(output.with_suffix(".md")),
+        "--budget-seconds",
+        "60",
+        "--started-epoch",
+        str(int(time.time()) - 4),
+    ]
+    for job in RERUN_JOBS:
+        command += ["--lane", f"{job}|Lane {job}|fixture|static|forbid"]
+    return subprocess.run(
+        command,
+        cwd=REPO,
+        env=gate_env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+def gate_errors(completed: subprocess.CompletedProcess[str], output: pathlib.Path) -> list[str]:
+    assert_failed_receipt(completed, output)
+    receipt = validate_receipt(json.loads(output.read_text(encoding="utf-8")), expected_kind="ci-gate")
+    return receipt["body"]["errors"]
+
+
+def assert_partial_rerun_contract(temporary: pathlib.Path, workspace: pathlib.Path, sha: str) -> None:
+    root = temporary / "rerun"
+    root.mkdir()
+    receipts = {
+        (job, attempt): job_receipt(workspace, attempt_env(workspace, sha, job, attempt))
+        for job in RERUN_JOBS
+        for attempt in (1, 3)
+    }
+    for attempt in (1, 3):
+        macos = receipts[("platform_macos", attempt)]
+        macos["body"]["phases"].append(
+            {"name": "Homebrew cask integrity", "durationSeconds": 1, "result": "passed"}
+        )
+        validate_receipt(macos, expected_kind="ci-job")
+
+    def scenario(name: str, chosen: list[dict]) -> pathlib.Path:
+        directory = root / name
+        directory.mkdir()
+        for payload in chosen:
+            write_attempt_receipt(directory, payload)
+        return directory
+
+    # Single attempt: every lane proven by attempt 1.
+    single = scenario("single", [receipts[(job, 1)] for job in RERUN_JOBS])
+    output = root / "single-gate.json"
+    completed = invoke_rerun(single, workspace, sha, output, attempt=1)
+    assert completed.returncode == 0, completed.stderr
+    gate = validate_receipt(json.loads(output.read_text(encoding="utf-8")), expected_kind="ci-gate")
+    assert gate["result"] == "passed", gate["body"]["errors"]
+    assert [row["receiptRunAttempt"] for row in gate["body"]["lanes"]] == [1] * len(RERUN_JOBS)
+    assert "reuses receipts" not in output.with_suffix(".md").read_text(encoding="utf-8")
+
+    # "Re-run failed jobs" on attempt 3: six lanes keep their attempt-1
+    # receipts, static_linux failed at attempt 1 and passed when re-run.
+    partial_receipts = [receipts[(job, 1)] for job in RERUN_JOBS if job != "static_linux"]
+    partial_receipts += [failed_copy(receipts[("static_linux", 1)]), receipts[("static_linux", 3)]]
+    partial = scenario("partial", partial_receipts)
+    output = root / "partial-gate.json"
+    completed = invoke_rerun(partial, workspace, sha, output, attempt=3)
+    assert completed.returncode == 0, completed.stderr
+    gate = validate_receipt(json.loads(output.read_text(encoding="utf-8")), expected_kind="ci-gate")
+    assert gate["result"] == "passed", gate["body"]["errors"]
+    attempts = {row["job"]: row["receiptRunAttempt"] for row in gate["body"]["lanes"]}
+    assert attempts == {job: 3 if job == "static_linux" else 1 for job in RERUN_JOBS}, attempts
+    summary = output.with_suffix(".md").read_text(encoding="utf-8")
+    assert "Attempt 3 reuses receipts from earlier attempts" in summary
+    assert "Lane update_contract_linux (attempt 1)" in summary
+    assert "Lane static_linux (attempt" not in summary
+
+    def rejected(name: str, chosen: list[dict], expected_error: str, **kwargs) -> None:
+        directory = scenario(name, chosen)
+        output = root / f"{name}-gate.json"
+        errors = gate_errors(invoke_rerun(directory, workspace, sha, output, attempt=3, **kwargs), output)
+        assert any(expected_error in error for error in errors), (name, errors)
+
+    carried = [receipts[(job, 1)] for job in RERUN_JOBS if job != "static_linux"]
+    passing_first = receipts[("static_linux", 1)]
+
+    # The newest receipt at or before this attempt is authoritative: an older
+    # passing receipt can never stand in for a newer failed one.
+    rejected(
+        "latest-failed",
+        carried + [passing_first, failed_copy(receipts[("static_linux", 3)])],
+        "static_linux receipt result is failed",
+    )
+
+    wrong_head = json.loads(json.dumps(receipts[("static_linux", 3)]))
+    wrong_head["headSha"] = "c" * 40
+    for detail in wrong_head["body"]["validationDetails"]:
+        detail["headSha"] = "c" * 40
+    rejected(
+        "latest-head-mismatch",
+        carried + [passing_first, validate_receipt(wrong_head, expected_kind="ci-job")],
+        "static_linux receipt headSha does not match this run",
+    )
+
+    wrong_tested = json.loads(json.dumps(receipts[("update_contract_linux", 1)]))
+    wrong_tested["testedSha"] = "d" * 40
+    for detail in wrong_tested["body"]["validationDetails"]:
+        detail["testedSha"] = "d" * 40
+    rejected(
+        "carried-tested-mismatch",
+        [receipt for receipt in carried if receipt["job"] != "update_contract_linux"]
+        + [validate_receipt(wrong_tested, expected_kind="ci-job"), receipts[("static_linux", 3)]],
+        "update_contract_linux receipt testedSha does not match this run",
+    )
+
+    wrong_tree = json.loads(json.dumps(receipts[("static_linux", 3)]))
+    other_tree = "sha256:" + "e" * 64
+    for source in [wrong_tree["source"]] + [d["source"] for d in wrong_tree["body"]["validationDetails"]]:
+        source["treeFingerprint"] = other_tree
+        if source.get("treeFingerprintAfter") is not None:
+            source["treeFingerprintAfter"] = other_tree
+    rejected(
+        "latest-tree-mismatch",
+        carried + [passing_first, validate_receipt(wrong_tree, expected_kind="ci-job")],
+        "selected receipts disagree on treeFingerprint",
+    )
+
+    rejected(
+        "missing-lane",
+        [receipt for receipt in carried if receipt["job"] != "secret-scan"]
+        + [receipts[("static_linux", 3)]],
+        "secret-scan produced no final ci-job receipt in run 4242 at or before attempt 3",
+    )
+
+    # GitHub reports the re-run lane's own result; a failure there still fails.
+    rejected(
+        "rerun-lane-failed",
+        carried + [receipts[("static_linux", 3)]],
+        "static_linux ended as failure",
+        needs={"static_linux": "failure"},
+    )
+
+    future = receipts[("static_linux", 3)]
+    directory = scenario("future-attempt", carried + [passing_first])
+    write_attempt_receipt(directory, json.loads(json.dumps(future)) | {"runAttempt": 4}, artifact_attempt=4)
+    output = root / "future-attempt-gate.json"
+    errors = gate_errors(invoke_rerun(directory, workspace, sha, output, attempt=3), output)
+    assert any("claims attempt 4, after this attempt 3" in error for error in errors), errors
+
+    directory = scenario("relabelled-artifact", carried)
+    write_attempt_receipt(directory, passing_first, artifact_attempt=3)
+    output = root / "relabelled-artifact-gate.json"
+    errors = gate_errors(invoke_rerun(directory, workspace, sha, output, attempt=3), output)
+    assert any("records attempt 1 but was uploaded as attempt 3" in error for error in errors), errors
+
+    other_run = json.loads(json.dumps(receipts[("static_linux", 3)]))
+    other_run["runId"] = 4343
+    for detail in other_run["body"]["validationDetails"]:
+        detail["runId"] = 4343
+    rejected(
+        "other-run",
+        carried + [validate_receipt(other_run, expected_kind="ci-job")],
+        "runId does not match this run",
+    )
+
+    directory = scenario("duplicate-attempt", carried + [receipts[("static_linux", 3)]])
+    duplicate = directory / "groundwork-job-static_linux-4242-3-copy"
+    duplicate.mkdir()
+    (duplicate / "groundwork-job-static_linux.json").write_text(
+        f"{json.dumps(receipts[('static_linux', 3)])}\n", encoding="utf-8"
+    )
+    output = root / "duplicate-attempt-gate.json"
+    errors = gate_errors(invoke_rerun(directory, workspace, sha, output, attempt=3), output)
+    assert any("duplicate receipt for static_linux at attempt 3" in error for error in errors), errors
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="groundwork-gate-test.") as temporary_name:
         temporary = pathlib.Path(temporary_name)
@@ -851,13 +1084,22 @@ def main() -> int:
             detail_provenance_output,
         )
 
+        # A receipt from an earlier attempt of this same run is what "Re-run
+        # failed jobs" leaves behind for lanes it did not re-run; it proves the
+        # lane as long as everything else about it matches this run.
         attempt_dir = temporary / "attempt"
         attempt_dir.mkdir()
-        wrong_attempt = json.loads(json.dumps(valid))
-        wrong_attempt["runAttempt"] = 1
-        write_job(attempt_dir, wrong_attempt)
+        earlier_attempt = job_receipt(workspace, {**lane_env, "GITHUB_RUN_ATTEMPT": "1"})
+        write_job(attempt_dir, earlier_attempt)
         attempt_output = temporary / "attempt-gate.json"
-        assert_failed_receipt(invoke(attempt_dir, workspace, lane_env, attempt_output), attempt_output)
+        completed = invoke(attempt_dir, workspace, lane_env, attempt_output)
+        assert completed.returncode == 0, completed.stderr
+
+        future_dir = temporary / "future-attempt"
+        future_dir.mkdir()
+        write_job(future_dir, job_receipt(workspace, {**lane_env, "GITHUB_RUN_ATTEMPT": "3"}))
+        future_output = temporary / "future-attempt-gate.json"
+        assert_failed_receipt(invoke(future_dir, workspace, lane_env, future_output), future_output)
 
         malformed_dir = temporary / "malformed"
         malformed_dir.mkdir()
@@ -881,14 +1123,12 @@ def main() -> int:
             json.loads(missing_output.read_text(encoding="utf-8")),
             expected_kind="ci-gate",
         )
-        retry_guidance = [
-            error for error in missing_receipt["body"]["errors"]
-            if "Re-run all jobs" in error
-        ]
-        assert len(retry_guidance) == 1
-        assert "Re-run failed jobs cannot reproduce attempt-bound receipts" in retry_guidance[0]
-        assert "Re-run all jobs" in missing_output.with_suffix(".md").read_text(encoding="utf-8")
+        assert missing_receipt["body"]["errors"] == [
+            "static_linux produced no final ci-job receipt in run 4242 at or before attempt 2"
+        ], missing_receipt["body"]["errors"]
+        assert "Re-run all jobs" not in missing_output.with_suffix(".md").read_text(encoding="utf-8")
 
+        assert_partial_rerun_contract(temporary, workspace, sha)
         assert_full_gate_contract(temporary, workspace, sha)
 
     print("test-aggregate-ci-receipts: passed")
