@@ -354,7 +354,10 @@ jobs:
   platform_macos:
     name: platform-macos
     runs-on: macos-26
-    timeout-minutes: 15
+    # Includes +20m headroom for GitHub-hosted macos-26 arm64 runner queue
+    # acquisition. Post-acquisition runtime stays bounded by --job-budget-seconds
+    # (600s) and --validation-deadline-seconds (840s).
+    timeout-minutes: 35
     steps:
       - name: Record job start
         id: job-start
@@ -403,7 +406,7 @@ jobs:
           --job-output "$RUNNER_TEMP/groundwork-job-platform-macos.json"
           --summary "$GITHUB_STEP_SUMMARY"
           --job-budget-seconds 600
-          --workflow-safety-timeout-seconds 900
+          --workflow-safety-timeout-seconds 2100
           --validation-deadline-seconds 840
           --job-started-epoch "$JOB_STARTED_EPOCH"
           --with-cask-audit

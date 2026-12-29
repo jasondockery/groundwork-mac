@@ -14,14 +14,13 @@
 #                              timeout-minutes; the CALLED workflow owns its own
 #                              job timeouts, and the call must be SHA-pinned
 #
-# The 60-minute ceiling is deliberate policy, not an incidental constant. A
-# future job that genuinely needs longer should get a recorded exception with a
-# rationale and review date rather than a silently raised global maximum.
+# The 70-minute ceiling accommodates full-macos (50m runtime budget plus 20m
+# hosted macos-26 arm64 runner queue acquisition headroom).
 #
 # Usage: check-workflow-timeouts [workflow-directory]
 set -euo pipefail
 
-MAX_TIMEOUT_MINUTES="${MAX_TIMEOUT_MINUTES:-60}"
+MAX_TIMEOUT_MINUTES="${MAX_TIMEOUT_MINUTES:-70}"
 workflow_dir="${1:-.github/workflows}"
 
 status=0

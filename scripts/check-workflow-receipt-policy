@@ -16,7 +16,7 @@ POLICIES = {
             "static_linux": ("static", 780, 540),
             "update_contract_linux": ("update", 1020, 840),
             "docker_contract_linux": ("docker", 900, 540),
-            "platform_macos": ("platform-macos", 900, 840),
+            "platform_macos": ("platform-macos", 2100, 840),
         },
         "receipt_timeouts": {
             "workflow-lint": 600,
@@ -28,7 +28,7 @@ POLICIES = {
         "gate": "full_gate",
         "validation": {
             "full_linux": ("full", 2700, 2400),
-            "full_macos": ("full", 3000, 2400),
+            "full_macos": ("full", 4200, 2400),
         },
         "receipt_timeouts": {},
     },
