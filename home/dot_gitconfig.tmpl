@@ -101,8 +101,32 @@
 # Absent when setup is skipped (for example, a mapped account is logged out);
 # git ignores missing [include] targets and falls back to the block above.
 {{- $xdgConfig := env "XDG_CONFIG_HOME" }}
+{{- $gwConfigDir := "~/.config/groundwork" }}
+{{- if $xdgConfig }}
+{{- $gwConfigDir = printf "%s/groundwork" $xdgConfig }}
+{{- end }}
 [include]
-    path = {{ if $xdgConfig }}{{ $xdgConfig }}{{ else }}~/.config{{ end }}/groundwork/github-https.gitconfig
+    path = {{ $gwConfigDir }}/github-https.gitconfig
+{{- if and (eq (get $developer "git_identity") "work") (hasKey . "email_work") (ne (default "" .email_work) "") (hasKey . "email_personal") (ne (default "" .email_personal) "") }}
+
+# Personal commit identity and hooks in owned jasondockery/* repositories when
+# global [user] email is work. Must appear after [user] (above) so it overrides
+# the work address, and before ~/.gitconfig.local so local overrides still win.
+# Git silently ignores includeIf.path when commit-guard.gitconfig is absent
+# (for example, before first install or when opted out prior to install).
+[includeIf "hasconfig:remote.*.url:https://github.com/[jJ][aA][sS][oO][nN][dD][oO][cC][kK][eE][rR][yY]/**"]
+    path = {{ $gwConfigDir }}/commit-guard.gitconfig
+[includeIf "hasconfig:remote.*.url:git@github.com:[jJ][aA][sS][oO][nN][dD][oO][cC][kK][eE][rR][yY]/**"]
+    path = {{ $gwConfigDir }}/commit-guard.gitconfig
+[includeIf "hasconfig:remote.*.url:ssh://git@github.com/[jJ][aA][sS][oO][nN][dD][oO][cC][kK][eE][rR][yY]/**"]
+    path = {{ $gwConfigDir }}/commit-guard.gitconfig
+[includeIf "hasconfig:remote.*.url:*:[jJ][aA][sS][oO][nN][dD][oO][cC][kK][eE][rR][yY]/**"]
+    path = {{ $gwConfigDir }}/commit-guard.gitconfig
+[includeIf "hasconfig:remote.*.url:ssh://*/[jJ][aA][sS][oO][nN][dD][oO][cC][kK][eE][rR][yY]/**"]
+    path = {{ $gwConfigDir }}/commit-guard.gitconfig
+
+[include]
+{{- end }}
     path = ~/.gitconfig.local
 {{- if and (eq .chezmoi.os "darwin") (ne .password_manager "none") (ne .signingkey "") }}
 

@@ -1,6 +1,9 @@
 {{- /* Installs groundwork-core's commit identity guard (core/docs/commit-identity.md) at user level. The guard is called in place from the pinned core checkout, never copied. Opt out with ~/.config/groundwork/commit-guard-off. Prints nothing on a rerun that changes nothing. */ -}}
+{{- $developer := includeTemplate "developer-settings" . | fromJson -}}
+{{- $scopePersonalEmail := and (eq (get $developer "git_identity") "work") (hasKey . "email_work") (ne (default "" .email_work) "") (hasKey . "email_personal") (ne (default "" .email_personal) "") -}}
 #!/usr/bin/env bash
 set -euo pipefail
 
 exec bash {{ joinPath .chezmoi.sourceDir "dot_local/share/groundwork/lib/commit-identity-install.sh" | quote }} \
-  --guard {{ joinPath .chezmoi.workingTree "core/commit-guard/commit-identity-guard.sh" | quote }}
+  --guard {{ joinPath .chezmoi.workingTree "core/commit-guard/commit-identity-guard.sh" | quote }}{{- if $scopePersonalEmail }} \
+  --user-email {{ .email_personal | quote }}{{- end }}
