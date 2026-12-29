@@ -19989,7 +19989,7 @@ PY
   expect_timeout_check 1 missing "has no timeout-minutes"
   expect_timeout_check 1 noninteger "must be a positive integer"
   expect_timeout_check 1 zero "must be greater than zero"
-  expect_timeout_check 1 over-max "exceeds the 60-minute ceiling"
+  expect_timeout_check 1 over-max "exceeds the 70-minute ceiling"
   expect_timeout_check 1 reusable-unpinned "not pinned to a full 40-character SHA"
   expect_timeout_check 1 reusable-with-timeout "must not declare timeout-minutes"
   expect_timeout_check 1 multi "has no timeout-minutes"
