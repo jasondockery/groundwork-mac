@@ -19,6 +19,7 @@ PATTERNS = REPO / "core/commit-guard/owner-remote-patterns"
 REDACT_CHECK = REPO / "core/redaction/check-redact-url.sh"
 DOCTOR = REPO / "home/dot_local/bin/executable_groundwork-doctor"
 RUN_AFTER = REPO / "home/run_after_24-commit-identity-guard.sh.tmpl"
+GITCONFIG_TMPL = REPO / "home/dot_gitconfig.tmpl"
 
 
 OWNED = {
@@ -65,10 +66,10 @@ class CommitIdentityInstallTests(unittest.TestCase):
             "GIT_CONFIG_NOSYSTEM": "1",
         }
 
-    def run_install(self, **extra):
+    def run_install(self, *args, **extra):
         env = dict(self.env, **extra)
         return subprocess.run(
-            ["bash", str(INSTALL), "--guard", str(GUARD)],
+            ["bash", str(INSTALL), "--guard", str(GUARD), *args],
             env=env, text=True, capture_output=True, timeout=30,
         )
 
@@ -446,6 +447,145 @@ class CommitIdentityInstallTests(unittest.TestCase):
                                 capture_output=True, timeout=30)
         self.assertIn("opted out", result.stdout)
         self.assertIn("not installed", result.stdout)
+
+    def render_template(self, template: Path, data: dict) -> subprocess.CompletedProcess:
+        cfg = Path(self.temp.name) / "chezmoi.toml"
+        lines = ["[data]"]
+        for key, value in data.items():
+            if isinstance(value, bool):
+                lines.append(f"{key} = {'true' if value else 'false'}")
+            else:
+                lines.append(f"{key} = {json.dumps(value)}")
+        cfg.write_text("\n".join(lines) + "\n")
+        return subprocess.run(
+            ["chezmoi", "--source", str(REPO), "--config", str(cfg), "execute-template"],
+            input=template.read_text(), text=True, capture_output=True, timeout=15,
+            env=dict(self.env),
+        )
+
+    def test_user_email_flag_sets_scoped_email_and_is_idempotent(self):
+        bad = self.run_install("--user-email", "a@example.com\nb@example.com")
+        self.assertEqual(bad.returncode, 64)
+        self.assertFalse(self.gw.exists())
+
+        result = self.run_install("--user-email", "personal@example.com")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        inc_path = str(self.gw / "commit-guard.gitconfig")
+        self.assertEqual(
+            self.git("config", "--file", inc_path, "--get", "user.email").stdout.strip(),
+            "personal@example.com",
+        )
+        self.assertEqual(
+            self.git("config", "--file", inc_path, "--get", "core.hooksPath").stdout.strip(),
+            str(self.hooks),
+        )
+
+        before = self.snapshot()
+        again = self.run_install("--user-email", "personal@example.com")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(again.stdout, "")
+        self.assertEqual(self.snapshot(), before)
+
+        cleared = self.run_install()
+        self.assertEqual(cleared.returncode, 0, cleared.stderr)
+        self.assertNotIn("@", (self.gw / "commit-guard.gitconfig").read_text())
+
+    def test_work_identity_scopes_personal_email_in_owned_repos(self):
+        data = {
+            "name": "Test User",
+            "email_personal": "personal@example.com",
+            "email_work": "work@example.com",
+            "git_identity": "work",
+            "password_manager": "none",
+            "signingkey": "",
+            "code_dir": str(self.home / "code"),
+        }
+        rendered_git = self.render_template(GITCONFIG_TMPL, data)
+        self.assertEqual(rendered_git.returncode, 0, rendered_git.stderr)
+        (self.home / ".gitconfig").write_text(rendered_git.stdout)
+
+        rendered_hook = self.render_template(RUN_AFTER, data)
+        self.assertEqual(rendered_hook.returncode, 0, rendered_hook.stderr)
+        self.assertIn("--user-email", rendered_hook.stdout)
+        self.assertIn("personal@example.com", rendered_hook.stdout)
+
+        ran = subprocess.run(
+            ["bash"], input=rendered_hook.stdout, env=dict(self.env),
+            text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+
+        # Rendered ~/.gitconfig includeIf keys must match .config/git/config (from PATTERNS).
+        home_keys = [
+            line.split(" ", 1)[0]
+            for line in self.git(
+                "config", "--file", str(self.home / ".gitconfig"),
+                "--get-regexp", r"^includeif\..*\.path$",
+            ).stdout.splitlines()
+        ]
+        xdg_keys = [
+            line.split(" ", 1)[0]
+            for line in self.git(
+                "config", "--file", str(self.home / ".config/git/config"),
+                "--get-regexp", r"^includeif\..*\.path$",
+            ).stdout.splitlines()
+        ]
+        self.assertEqual(home_keys, xdg_keys)
+        self.assertEqual(len(home_keys), 5)
+
+        self.assertEqual(self.git("config", "--get", "user.email").stdout.strip(), "work@example.com")
+
+        for form, url in OWNED.items():
+            repo = self.make_repo(remote=url, name="work-owned-" + form)
+            self.assertEqual(
+                self.git("config", "--get", "user.email", cwd=repo).stdout.strip(),
+                "personal@example.com",
+                form,
+            )
+            self.assertEqual(
+                self.git("config", "--get", "core.hooksPath", cwd=repo).stdout.strip(),
+                str(self.hooks),
+                form,
+            )
+
+        for name, remote in [("work-employer", EMPLOYER), ("work-no-remote", None)] + list(NOT_OWNED.items()):
+            repo = self.make_repo(remote=remote, name="work-other-" + name)
+            self.assertEqual(
+                self.git("config", "--get", "user.email", cwd=repo).stdout.strip(),
+                "work@example.com",
+                name,
+            )
+            self.assertEqual(
+                self.git("config", "--get", "core.hooksPath", cwd=repo).stdout.strip(),
+                "",
+                name,
+            )
+
+        # ~/.gitconfig.local still wins over commit-guard.gitconfig.
+        (self.home / ".gitconfig.local").write_text("[user]\n\temail = local-override@example.com\n")
+        owned_repo = self.home / "work-owned-ssh"
+        self.assertEqual(
+            self.git("config", "--get", "user.email", cwd=owned_repo).stdout.strip(),
+            "local-override@example.com",
+        )
+
+    def test_personal_identity_omits_user_email_and_gitconfig_includeifs(self):
+        data = {
+            "name": "Test User",
+            "email_personal": "personal@example.com",
+            "email_work": "work@example.com",
+            "git_identity": "personal",
+            "password_manager": "none",
+            "signingkey": "",
+            "code_dir": str(self.home / "code"),
+        }
+        rendered_hook = self.render_template(RUN_AFTER, data)
+        self.assertEqual(rendered_hook.returncode, 0, rendered_hook.stderr)
+        self.assertNotIn("--user-email", rendered_hook.stdout)
+
+        rendered_git = self.render_template(GITCONFIG_TMPL, data)
+        self.assertEqual(rendered_git.returncode, 0, rendered_git.stderr)
+        self.assertNotIn("commit-guard.gitconfig", rendered_git.stdout)
 
 
 

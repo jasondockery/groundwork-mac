@@ -3,6 +3,7 @@
 # (core/docs/commit-identity.md) into this user's git and Claude Code setup.
 #
 #   commit-identity-install.sh --guard PATH_TO_PINNED_commit-identity-guard.sh
+#                              [--user-email EMAIL]
 #
 # Scope: user-level hooks, active only in repositories this user owns. Hooks
 # live in ~/.config/groundwork/git-hooks and call the PINNED guard through a
@@ -24,22 +25,41 @@
 set -euo pipefail
 
 guard=""
+user_email=""
 while (($#)); do
   case "$1" in
     --guard)
-      guard="${2:-}"
-      shift 2 || true
+      if (($# < 2)); then
+        echo "usage: commit-identity-install.sh --guard PATH [--user-email EMAIL]" >&2
+        exit 64
+      fi
+      guard="$2"
+      shift 2
+      ;;
+    --user-email)
+      if (($# < 2)); then
+        echo "usage: commit-identity-install.sh --guard PATH [--user-email EMAIL]" >&2
+        exit 64
+      fi
+      user_email="$2"
+      shift 2
       ;;
     *)
-      echo "usage: commit-identity-install.sh --guard PATH" >&2
+      echo "usage: commit-identity-install.sh --guard PATH [--user-email EMAIL]" >&2
       exit 64
       ;;
   esac
 done
 if [[ -z "$guard" ]]; then
-  echo "usage: commit-identity-install.sh --guard PATH" >&2
+  echo "usage: commit-identity-install.sh --guard PATH [--user-email EMAIL]" >&2
   exit 64
 fi
+case "$user_email" in
+  *$'\n'* | *$'\r'*)
+    echo "commit-identity-install.sh: --user-email must not contain newlines" >&2
+    exit 64
+    ;;
+esac
 
 cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
 gw="$cfg/groundwork"
@@ -181,7 +201,8 @@ done
 # patterns were read and validated before anything was written.
 include_file="$gw/commit-guard.gitconfig"
 cwd_safe="$(mktemp -d)"
-trap 'rmdir "$cwd_safe" 2>/dev/null || true' EXIT
+tmp_inc=""
+trap 'rm -f "$tmp_inc" 2>/dev/null || true; rmdir "$cwd_safe" 2>/dev/null || true' EXIT
 git_version="$(git --version 2>/dev/null | sed -n 's/^git version \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')"
 git_major="${git_version%% *}"
 git_minor="${git_version##* }"
@@ -196,11 +217,18 @@ if [[ -z "$git_version" ]] || ((git_major < 2 || (git_major == 2 && git_minor < 
 elif [[ -n "$current" ]]; then
   say "core.hooksPath is already set to $current; left alone, so the guard hooks are not active. Chain $hooks/commit-msg and $hooks/pre-push from it to use them."
 else
-  include_text="[core]
-	hooksPath = $hooks"
-  if [[ "$(cat "$include_file" 2>/dev/null || true)" != "$include_text" ]]; then
-    printf '%s\n' "$include_text" >"$include_file"
+  tmp_inc="$(mktemp "$gw/.commit-guard.gitconfig.XXXXXX")"
+  git config --file "$tmp_inc" core.hooksPath "$hooks"
+  if [[ -n "$user_email" ]]; then
+    git config --file "$tmp_inc" user.email "$user_email"
+  fi
+  if ! cmp -s "$tmp_inc" "$include_file" 2>/dev/null; then
+    mv -f "$tmp_inc" "$include_file"
+    tmp_inc=""
     changed=1
+  else
+    rm -f "$tmp_inc"
+    tmp_inc=""
   fi
   mkdir -p "$(dirname "$xdg_git")"
   for url in "${owner_patterns[@]}"; do
