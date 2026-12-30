@@ -45,6 +45,7 @@ wider.
 | Homebrew orphaned dependencies | automatic in `update-all` | `brew autoremove` after a successful upgrade (removes formulae no requested package depends on) |
 | Homebrew old versions, locks, download cache | automatic in `update-all` | `groundwork-cleanup --yes` runs `brew cleanup --prune=all` after `autoremove`; consolidated receipt + per-stage pending record on failure |
 | npm cache | automatic in `update-all` | `npm cache verify` (npm's own conservative GC), run from `$HOME`; then `groundwork-disk-tidy` runs `npm cache clean --force` when the cache is over 3 GiB |
+| mise download cache | automatic in `update-all` | `groundwork-disk-tidy` runs `mise cache clear` for download archives only (never touching installed runtimes or shims under `~/.local/share/mise`), standing down while tests or `mise` installs run |
 | pnpm selected stores | automatic when due in `update-all` | `groundwork-cleanup --yes` consumes strict live canonical `groundwork-repos --strict --no-cache list` discovery, accepts exact repository pins only, resolves offline, and prunes standard or explicitly trusted stores on one machine-wide cadence |
 | Package-manager report / exceptional pass | advanced | `groundwork-cleanup` is read-only; `--yes` runs due supported maintenance; `--yes --force` ignores pnpm cadence for eligible candidates and succeeds as a no-op when none exist; `--yes --clear-pending <stage>` acknowledges one intentionally unrepairable reminder without running cleanup |
 | Whole pnpm store generations | report / owner-confirmed | unmatched real `v<major>` directories are reported for review and never raw-deleted; symlinks are reported but not followed |
@@ -61,9 +62,10 @@ wider.
 | Unavailable simulators | automatic in `update-all` | `groundwork-disk-tidy` runs `xcrun simctl delete unavailable` on a Mac |
 | Simulator runtimes older than the newest per platform | ask first in `update-all` | `groundwork-disk-tidy` lists them with sizes; versions compare as numbers, and only deletable, ready runtimes are candidates |
 | Xcode device support | report only | doctor `--storage` points at Xcode Settings > Components |
+| T3 scratch | automatic in `update-all` | `groundwork-disk-tidy` prunes top-level entries under `~/.t3/scratch` older than 7 days (`GROUNDWORK_T3_SCRATCH_MAX_AGE_DAYS`) only when no `.git` checkout inside is dirty, stashed, or unpushed, no live process uses them, and they are not symlinks |
 | Trash | ask first in `update-all` | `groundwork-disk-tidy` shows the size; an item holding a Git checkout stays |
 | apt download cache | automatic in `update-all` on Linux and WSL2 | `groundwork-disk-tidy` runs `sudo -n apt-get clean` only while administrator permission is already active; otherwise it prints the command. It never prompts |
-| Disk report | automatic in `update-all`, also on its failure path | `groundwork-disk-tidy`: free space with a warning under 15%, the 10 biggest folders under `~` and `~/code`, and iPhone backups on a Mac |
+| Disk report | automatic in `update-all`, also on its failure path | `groundwork-disk-tidy`: free space with a warning under 15%, the 10 biggest folders under `~` and `~/code`, AI-agent footprints (`~/.t3/worktrees`, `~/.t3/scratch`, `~/.t3/logs`, `~/.claude/projects` when present), read-only warnings for stray Git checkouts under `~/.cache` or `$XDG_CACHE_HOME`, and iPhone backups on a Mac |
 | Legacy `~/.nvm` | report only | doctor `--storage` names the intent (mise owns Node) and defers the live-owner question to `--node-toolchain` |
 | Parallels / VMs | report only | doctor `--storage` points at Parallels' own Reclaim; Groundwork never touches VM files |
 | Project caches (`.turbo`, `node_modules`, `dist`, `target`) | out of scope | each repository's own clean command |
