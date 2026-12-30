@@ -23,11 +23,15 @@ Usage:
 
 Automatic (nothing is lost; each tool rebuilds what goes):
   npm cache                  npm cache clean --force on the path it checked, over 3 GiB
+  mise cache                 mise cache clear (download archives only; installed runtimes
+                             and shims stay)
   Docker build cache         docker builder prune, for cache unused for over a week
+  T3 Code scratch            stale entries under ~/.t3/scratch older than 7 days with no
+                             dirty/unpushed Git work, symlinks, or live processes
   Unavailable simulators     xcrun simctl delete unavailable (Mac)
   apt cache                  sudo -n apt-get clean (Linux and WSL2, only while
                              administrator permission is already active)
-  Homebrew stays with groundwork-cleanup, which update-all runs earlier.
+  Homebrew and pnpm stores stay with groundwork-cleanup, which update-all runs earlier.
 
 Ask first (shows the size; the default is no; needs a terminal):
   Unused Docker images       docker image prune --all
@@ -35,10 +39,13 @@ Ask first (shows the size; the default is no; needs a terminal):
   Trash                      empties it, keeping any item that holds a Git checkout
 
 Report: free space with a warning under 15%, the 10 biggest folders under ~ and
-~/code, and iPhone backups on a Mac.
+~/code, AI-agent footprints (~/.t3/worktrees, ~/.t3/scratch, ~/.t3/logs,
+~/.claude/projects), read-only warnings for stray Git checkouts under ~/.cache or
+$XDG_CACHE_HOME, and iPhone backups on a Mac.
 
-Never touched: ~/.t3, ~/.aws, ~/.ssh, ~/.config/gh, Docker volumes, any pnpm store
-(only pnpm store prune), and the contents of any repo checkout or its .git.
+Never touched: ~/.t3 threads, settings, worktrees, and logs (outside stale scratch),
+~/.aws, ~/.ssh, ~/.config/gh, Docker volumes, pnpm stores (handled on cadence by
+groundwork-cleanup), and the contents of any repo checkout or its .git.
 
 Docker and tool-cache steps stand down, and say why, while test processes run.
 Docker is never started, and a remote endpoint or builder is refused. A failed step

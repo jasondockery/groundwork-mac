@@ -396,6 +396,57 @@ esac
         self.assertIn("Older simulator runtimes: not offered because", result.stdout)
         self.assertEqual([c for c in self.commands() if c.startswith(("xcrun", "npm", "docker"))], [])
 
+    def test_shared_v0_20_steps_mise_and_t3_scratch_are_wired(self):
+        mise_cache = self.home / "Library/Caches/mise"
+        self.fill(mise_cache / "archive.tar.gz", 32)
+        stale_entry = self.home / ".t3/scratch/old-session"
+        self.fill(stale_entry / "note.txt", 16)
+        old_time = time.time() - (10 * 86400)
+        os.utime(stale_entry / "note.txt", (old_time, old_time))
+        os.utime(stale_entry, (old_time, old_time))
+
+        self.tool("mise", (
+            '#!/bin/bash\n'
+            'printf "mise %s\\n" "$*" >>"$FAKE_LOG"\n'
+            'case "$*" in\n'
+            '  "which "*) exit 1 ;;\n'
+            '  "cache path") printf "%s\\n" "$HOME/Library/Caches/mise" ;;\n'
+            '  "cache clear") rm -rf "$HOME/Library/Caches/mise"/* ;;\n'
+            '  *) exit 99 ;;\n'
+            'esac\n'
+        ))
+        self.tool("pnpm", (
+            '#!/bin/bash\n'
+            'printf "pnpm %s\\n" "$*" >>"$FAKE_LOG"\n'
+            'case "$*" in\n'
+            '  "store path") printf "%s\\n" "$HOME/Library/pnpm/store/v10" ;;\n'
+            '  *) exit 99 ;;\n'
+            'esac\n'
+        ))
+
+        dry = self.run_core("--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("Would run: mise cache clear", dry.stdout)
+        self.assertIn("T3 Code scratch:", dry.stdout)
+        self.assertIn("prune 1 stale entry(s) under ~/.t3/scratch", dry.stdout)
+        self.assertNotIn("pnpm store:", dry.stdout)
+        self.assertNotIn("mise cache clear", self.commands())
+        self.assertNotIn("pnpm store prune", self.commands())
+        self.assertTrue(stale_entry.exists())
+
+        self.log.write_text("")
+        run = self.run_core()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("mise cache clear", self.commands())
+        self.assertNotIn("pnpm store prune", self.commands())
+        self.assertFalse(stale_entry.exists())
+
+    def test_test_run_stands_mise_step_down(self):
+        (self.state / "lanes").write_text("  20 pnpm test\n")
+        result = self.run_core()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("mise cache: skipped because test processes are running", result.stdout)
+
 
 class LinuxStepsTest(Fixture):
     def setUp(self):

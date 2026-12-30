@@ -24,7 +24,9 @@ dc_adapter_steps() {
     dc_step auto tool apt-cache "apt cache"
   fi
   dc_step auto tool npm-cache "npm cache"
+  dc_step auto tool mise-cache "mise cache"
   dc_step auto tool docker-build-cache "Docker build cache"
+  dc_step auto any t3-scratch "T3 Code scratch"
   if [[ "$dc_tidy_on_mac" -eq 1 ]]; then
     dc_step auto tool simulators-unavailable "Unavailable simulators"
   fi
