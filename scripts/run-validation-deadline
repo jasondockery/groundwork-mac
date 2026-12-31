@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import select
 import signal
 import subprocess
 import sys
@@ -106,6 +107,77 @@ def _terminate_owned_group_after_owner_death(grace_seconds: int) -> None:
     os._exit(CLEANUP_UNCONFIRMED_STATUS)
 
 
+def owner_lifeline(
+    target_pgid: int,
+    owner_fd: int,
+    release_fd: int,
+    grace_seconds: int,
+) -> int:
+    """Out-of-group lifeline that cleans target_pgid even if it is SIGSTOPped."""
+
+    for signum in HANDLED_SIGNALS:
+        signal.signal(signum, signal.SIG_IGN)
+    release_eof = False
+    watch_fds = [owner_fd, release_fd]
+    try:
+        while watch_fds:
+            try:
+                readable, _, _ = select.select(watch_fds, [], [])
+            except InterruptedError:
+                continue
+            if release_fd in readable:
+                try:
+                    release_chunk = os.read(release_fd, 16)
+                except (InterruptedError, BlockingIOError):
+                    continue
+                except OSError:
+                    release_chunk = b""
+                if release_chunk:
+                    return 0
+                release_eof = True
+                watch_fds = [fd for fd in watch_fds if fd != release_fd]
+            if owner_fd in readable:
+                try:
+                    owner_chunk = os.read(owner_fd, 16)
+                except (InterruptedError, BlockingIOError):
+                    continue
+                except OSError:
+                    owner_chunk = b""
+                if owner_chunk == b"":
+                    if release_eof and not group_running(target_pgid):
+                        return 0
+                    print(
+                        "run-validation-deadline: outer owner disappeared; "
+                        "cancelling validator process group",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    try:
+                        os.killpg(target_pgid, signal.SIGTERM)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    deadline = time.monotonic() + grace_seconds
+                    while time.monotonic() < deadline:
+                        if not group_running(target_pgid):
+                            return 0
+                        time.sleep(0.05)
+                    try:
+                        os.killpg(target_pgid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    return 0
+        return 0
+    finally:
+        try:
+            os.close(owner_fd)
+        except OSError:
+            pass
+        try:
+            os.close(release_fd)
+        except OSError:
+            pass
+
+
 def supervise(
     status_descriptor: int,
     owner_descriptor: int,
@@ -116,6 +188,9 @@ def supervise(
 
     released = False
     requested_signal: int | None = None
+    lifeline: subprocess.Popen[bytes] | None = None
+    release_read_fd: int | None = None
+    release_write_fd: int | None = None
 
     def request_release(_signum: int, _frame: object) -> None:
         nonlocal released
@@ -133,17 +208,50 @@ def supervise(
     signal.signal(RELEASE_SIGNAL, request_release)
     for signum in HANDLED_SIGNALS:
         signal.signal(signum, request_termination)
+
+    try:
+        release_read_fd, release_write_fd = os.pipe()
+        lifeline = subprocess.Popen(
+            [
+                sys.executable,
+                str(pathlib.Path(__file__).resolve()),
+                "--owner-lifeline-pgid",
+                str(os.getpid()),
+                "--owner-fd",
+                str(owner_descriptor),
+                "--release-fd",
+                str(release_read_fd),
+                "--grace-seconds",
+                str(grace_seconds),
+            ],
+            start_new_session=True,
+            pass_fds=(owner_descriptor, release_read_fd),
+        )
+    except OSError:
+        lifeline = None
+    finally:
+        if release_read_fd is not None:
+            os.close(release_read_fd)
+            release_read_fd = None
+
     os.set_blocking(owner_descriptor, False)
+
+    def handle_owner_death() -> None:
+        if lifeline is not None and lifeline.poll() is None:
+            wait_deadline = time.monotonic() + grace_seconds + 2
+            while time.monotonic() < wait_deadline and lifeline.poll() is None:
+                time.sleep(0.05)
+        _terminate_owned_group_after_owner_death(grace_seconds)
 
     def require_owner() -> None:
         if not _owner_is_alive(owner_descriptor):
-            _terminate_owned_group_after_owner_death(grace_seconds)
+            handle_owner_death()
 
     def publish_status(status: int) -> None:
         try:
             _write_status(status_descriptor, status)
         except BrokenPipeError:
-            _terminate_owned_group_after_owner_death(grace_seconds)
+            handle_owner_death()
 
     try:
         launch_delay_raw = os.environ.get(
@@ -200,9 +308,23 @@ def supervise(
         while not released:
             require_owner()
             time.sleep(0.05)
+        if release_write_fd is not None:
+            try:
+                os.write(release_write_fd, b"1")
+            except OSError:
+                pass
+            os.close(release_write_fd)
+            release_write_fd = None
         return 0
     finally:
+        if release_write_fd is not None:
+            os.close(release_write_fd)
         os.close(owner_descriptor)
+        if lifeline is not None and released:
+            try:
+                lifeline.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
 
 
 class StatusChannel:
@@ -678,7 +800,44 @@ def parse_supervisor_arguments(
     )
 
 
+def parse_lifeline_arguments(
+    arguments: list[str],
+) -> tuple[int, int, int, int]:
+    if (
+        len(arguments) != 8
+        or arguments[0] != "--owner-lifeline-pgid"
+        or arguments[2] != "--owner-fd"
+        or arguments[4] != "--release-fd"
+        or arguments[6] != "--grace-seconds"
+    ):
+        raise ValueError("invalid internal owner-lifeline invocation")
+    if (
+        not arguments[1].isdigit()
+        or int(arguments[1]) <= 0
+        or not arguments[3].isdigit()
+        or not arguments[5].isdigit()
+        or not arguments[7].isdigit()
+        or int(arguments[7]) <= 0
+    ):
+        raise ValueError("invalid internal owner-lifeline invocation")
+    return (
+        int(arguments[1]),
+        int(arguments[3]),
+        int(arguments[5]),
+        int(arguments[7]),
+    )
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["--owner-lifeline-pgid"]:
+        try:
+            target_pgid, owner_fd, release_fd, grace_seconds = (
+                parse_lifeline_arguments(sys.argv[1:])
+            )
+        except ValueError as error:
+            print(f"run-validation-deadline: {error}", file=sys.stderr)
+            return 64
+        return owner_lifeline(target_pgid, owner_fd, release_fd, grace_seconds)
     if sys.argv[1:2] == ["--supervise-status-fd"]:
         try:
             descriptor, owner_descriptor, grace_seconds, command = (

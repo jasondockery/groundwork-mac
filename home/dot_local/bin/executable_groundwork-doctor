@@ -1502,6 +1502,7 @@ ai_tools_section() {
   owner="$(gw_doctor_selected_claude_code_owner)"
   gw_claude_ownership_report
   gw_claude_dual_install_report "$owner"
+  gw_t3_dual_install_report
   gw_t3_claude_report "$owner"
   gw_t3_claude_subagent_caps_report
   gw_t3_indexeddb_report

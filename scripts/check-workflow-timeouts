@@ -15,7 +15,7 @@
 #                              job timeouts, and the call must be SHA-pinned
 #
 # The 70-minute ceiling accommodates full-macos (50m runtime budget plus 20m
-# hosted macos-26 arm64 runner queue acquisition headroom).
+# hosted macos-15 / macos-26 arm64 runner queue acquisition headroom).
 #
 # Usage: check-workflow-timeouts [workflow-directory]
 set -euo pipefail

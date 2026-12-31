@@ -353,8 +353,8 @@ jobs:
 
   platform_macos:
     name: platform-macos
-    runs-on: macos-26
-    # Includes +20m headroom for GitHub-hosted macos-26 arm64 runner queue
+    runs-on: macos-15
+    # Includes +20m headroom for GitHub-hosted macos-15 arm64 runner queue
     # acquisition. Post-acquisition runtime stays bounded by --job-budget-seconds
     # (600s) and --validation-deadline-seconds (840s).
     timeout-minutes: 35
