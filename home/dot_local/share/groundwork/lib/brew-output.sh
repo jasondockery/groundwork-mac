@@ -2,7 +2,7 @@
 
 # Classify Homebrew's human stream without turning unknown warnings or errors
 # into success. Callers keep the raw log and the child status remains
-# authoritative. This filter suppresses only two exact, bounded no-change
+# authoritative. This filter suppresses only three exact, bounded no-change
 # message shapes that Homebrew currently prefixes Warning:.
 
 gw_brew_classify_stream() {
@@ -42,7 +42,8 @@ gw_brew_classify_stream() {
       gsub(esc "\\[[0-9;]*m", "", clean)
       sub(/\r$/, "", clean)
       if (clean ~ /^Warning: [A-Za-z0-9@+._-]+ [A-Za-z0-9.+_,-]+ already installed$/ ||
-          clean ~ /^Warning: Not upgrading [A-Za-z0-9@+._-]+, the latest version is already installed$/) {
+          clean ~ /^Warning: Not upgrading [A-Za-z0-9@+._-]+, the latest version is already installed$/ ||
+          clean ~ /^Warning: Not upgrading [A-Za-z0-9@+._-]+, no newer app version was detected$/) {
         current++
         next
       }
@@ -92,7 +93,8 @@ gw_brew_classify_transcript() {
       gsub(/[\b]/, "", clean)
       print clean >> normalized_log
       if (clean ~ /^Warning: [A-Za-z0-9@+._-]+ [A-Za-z0-9.+_,-]+ already installed$/ ||
-          clean ~ /^Warning: Not upgrading [A-Za-z0-9@+._-]+, the latest version is already installed$/) {
+          clean ~ /^Warning: Not upgrading [A-Za-z0-9@+._-]+, the latest version is already installed$/ ||
+          clean ~ /^Warning: Not upgrading [A-Za-z0-9@+._-]+, no newer app version was detected$/) {
         current++
         return
       }
@@ -313,6 +315,157 @@ gw_brew_report_formula_dependents() {
   fi
 }
 
+# Compare two plain dotted-integer version strings (Bash 3.2 compatible).
+# Outputs -1, 0, or 1; returns non-zero if either input is not plain dotted
+# decimal integers or has a segment longer than 18 digits.
+gw_brew_compare_dotted_ints() {
+  local left="$1" right="$2"
+  local dotted_re='^[0-9]+([.][0-9]+)*$'
+  [[ "$left" =~ $dotted_re ]] || return 1
+  [[ "$right" =~ $dotted_re ]] || return 1
+
+  local -a left_parts=() right_parts=()
+  IFS='.' read -r -a left_parts <<<"$left"
+  IFS='.' read -r -a right_parts <<<"$right"
+
+  local seg
+  for seg in "${left_parts[@]}" "${right_parts[@]}"; do
+    [[ "${#seg}" -le 18 ]] || return 1
+  done
+
+  local max_len="${#left_parts[@]}"
+  if [[ "${#right_parts[@]}" -gt "$max_len" ]]; then
+    max_len="${#right_parts[@]}"
+  fi
+
+  local i=0 l_seg r_seg l_val r_val
+  while [[ "$i" -lt "$max_len" ]]; do
+    l_seg="${left_parts[$i]:-0}"
+    r_seg="${right_parts[$i]:-0}"
+    l_val=$((10#$l_seg))
+    r_val=$((10#$r_seg))
+    if [[ "$l_val" -gt "$r_val" ]]; then
+      printf '1\n'
+      return 0
+    elif [[ "$l_val" -lt "$r_val" ]]; then
+      printf '%s\n' '-1'
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  printf '0\n'
+  return 0
+}
+
+# Compare two release or channel-prerelease version strings (Bash 3.2
+# compatible). Outputs -1, 0, or 1; returns non-zero when incomparable so
+# callers fail closed.
+gw_brew_compare_release_versions() {
+  local v_bundle="$1" v_tap="$2"
+  local dotted_re='^[0-9]+([.][0-9]+)*$'
+  local pre_re='^([0-9]+([.][0-9]+)*)-([A-Za-z]+)[.]([0-9]+([.][0-9]+)*)$'
+  local bundle_base="" bundle_channel="" bundle_pre=""
+  local tap_base="" tap_channel="" tap_pre=""
+  local base_cmp=""
+
+  if [[ "$v_bundle" =~ $dotted_re ]]; then
+    if [[ "$v_tap" =~ $dotted_re ]]; then
+      gw_brew_compare_dotted_ints "$v_bundle" "$v_tap"
+      return $?
+    fi
+    if [[ "$v_tap" =~ $pre_re ]]; then
+      tap_base="${BASH_REMATCH[1]}"
+      base_cmp="$(gw_brew_compare_dotted_ints "$v_bundle" "$tap_base")" || return 1
+      if [[ "$base_cmp" -ge 0 ]]; then
+        printf '1\n'
+      else
+        printf '%s\n' '-1'
+      fi
+      return 0
+    fi
+    return 1
+  fi
+
+  if [[ "$v_bundle" =~ $pre_re ]]; then
+    bundle_base="${BASH_REMATCH[1]}"
+    bundle_channel="${BASH_REMATCH[3]}"
+    bundle_pre="${BASH_REMATCH[4]}"
+    if [[ "$v_tap" =~ $dotted_re ]]; then
+      base_cmp="$(gw_brew_compare_dotted_ints "$bundle_base" "$v_tap")" || return 1
+      if [[ "$base_cmp" -gt 0 ]]; then
+        printf '1\n'
+      else
+        printf '%s\n' '-1'
+      fi
+      return 0
+    fi
+    if [[ "$v_tap" =~ $pre_re ]]; then
+      tap_base="${BASH_REMATCH[1]}"
+      tap_channel="${BASH_REMATCH[3]}"
+      tap_pre="${BASH_REMATCH[4]}"
+      base_cmp="$(gw_brew_compare_dotted_ints "$bundle_base" "$tap_base")" || return 1
+      if [[ "$base_cmp" -ne 0 ]]; then
+        printf '%s\n' "$base_cmp"
+        return 0
+      fi
+      [[ "$bundle_channel" == "$tap_channel" ]] || return 1
+      gw_brew_compare_dotted_ints "$bundle_pre" "$tap_pre"
+      return $?
+    fi
+  fi
+
+  return 1
+}
+
+# Return 0 only when the live app bundle's Info.plist version is provably >=
+# the Homebrew tap cask version. Ambiguous or incomparable formats return 1 so
+# Homebrew decides.
+gw_brew_bundle_version_at_least() {
+  local bundle_short="$1" bundle_build="$2" cask_available="$3"
+  [[ -n "$bundle_short" && -n "$cask_available" ]] || return 1
+
+  if [[ "$bundle_short" == "$cask_available" ]]; then
+    return 0
+  fi
+  if [[ -n "$bundle_build" ]] && {
+    [[ "${bundle_short},${bundle_build}" == "$cask_available" ]] \
+      || [[ "${bundle_short}-${bundle_build}" == "$cask_available" ]]
+  }; then
+    return 0
+  fi
+
+  local has_comma=0 tap_short="$cask_available" tap_rest=""
+  if [[ "$cask_available" == *,* ]]; then
+    has_comma=1
+    tap_short="${cask_available%%,*}"
+    tap_rest="${cask_available#*,}"
+  fi
+
+  local short_cmp=""
+  short_cmp="$(gw_brew_compare_release_versions "$bundle_short" "$tap_short")" || return 1
+  if [[ "$short_cmp" == "1" ]]; then
+    return 0
+  fi
+  if [[ "$short_cmp" == "-1" ]]; then
+    return 1
+  fi
+
+  if [[ "$has_comma" -eq 0 ]]; then
+    return 0
+  fi
+  [[ "$tap_rest" != *,* ]] || return 1
+  [[ -n "$bundle_build" && -n "$tap_rest" ]] || return 1
+  if [[ "$bundle_build" == "$tap_rest" ]]; then
+    return 0
+  fi
+  [[ "${bundle_build//[^.]/}" == "${tap_rest//[^.]/}" ]] || return 1
+  [[ "$bundle_build" != "$bundle_short" || "$tap_rest" == "$tap_short" ]] || return 1
+
+  local build_cmp=""
+  build_cmp="$(gw_brew_compare_dotted_ints "$bundle_build" "$tap_rest")" || return 1
+  [[ "$build_cmp" == "0" || "$build_cmp" == "1" ]]
+}
+
 # Classify one Homebrew metadata snapshot before update-all starts a cask
 # replacement. A cask on the declared vendor-updater list stays with its own
 # updater even when the cask is checksummed (Brave, installed with --require-sha,
@@ -515,7 +668,8 @@ gw_brew_classify_cask_metadata() {
   if [[ -n "$applications_dir" ]]; then
     local apps_checked_file="${classification_file}.apps.$$"
     local cask_token cask_disposition cask_reason cask_installed cask_available cask_apps
-    local app_target check_path app_missing
+    local app_target check_path app_missing bundle_short bundle_build
+    local parent_symlink ancestor_dir
     local cask_target_list=()
     : >"$apps_checked_file"
     while IFS=$'\t' read -r cask_token cask_disposition cask_reason \
@@ -543,6 +697,46 @@ gw_brew_classify_cask_metadata() {
         if [[ "$app_missing" -eq 1 ]]; then
           cask_disposition="review"
           cask_reason="broken-caskroom"
+        elif [[ "${#cask_target_list[@]}" -eq 1 ]] && {
+          [[ "$cask_disposition" == "auto-check" ]] \
+            || [[ "$cask_disposition" == "consent" && "$cask_reason" == "self-updating+privileged-replacement" ]]
+        }; then
+          parent_symlink=0
+          ancestor_dir="${check_path%/*}"
+          if [[ "$check_path" == "${applications_dir%/}/"* ]]; then
+            while [[ -n "$ancestor_dir" && "$ancestor_dir" != "${applications_dir%/}" && "$ancestor_dir" != "/" ]]; do
+              if [[ -L "$ancestor_dir" ]]; then
+                parent_symlink=1
+                break
+              fi
+              ancestor_dir="${ancestor_dir%/*}"
+            done
+          else
+            while [[ -n "$ancestor_dir" && "$ancestor_dir" != "/" ]]; do
+              if [[ -L "$ancestor_dir" ]]; then
+                parent_symlink=1
+                break
+              fi
+              ancestor_dir="${ancestor_dir%/*}"
+            done
+          fi
+          if [[ "$parent_symlink" -eq 0 && ! -L "$check_path" && -d "$check_path" &&
+            ! -L "$check_path/Contents" && -d "$check_path/Contents" &&
+            ! -L "$check_path/Contents/Info.plist" && -f "$check_path/Contents/Info.plist" ]] \
+            && command -v plutil >/dev/null 2>&1; then
+            bundle_short="$(plutil -extract CFBundleShortVersionString raw "$check_path/Contents/Info.plist" 2>/dev/null || true)"
+            bundle_build="$(plutil -extract CFBundleVersion raw "$check_path/Contents/Info.plist" 2>/dev/null || true)"
+            if [[ -n "$bundle_short" && "$bundle_short" != *[[:cntrl:]]* && "$bundle_build" != *[[:cntrl:]]* ]] \
+              && gw_brew_bundle_version_at_least "$bundle_short" "$bundle_build" "$cask_available"; then
+              if [[ "$cask_disposition" == "auto-check" ]]; then
+                cask_disposition="current"
+                cask_reason="self-updating"
+              else
+                cask_disposition="current"
+                cask_reason="self-updating+privileged-replacement"
+              fi
+            fi
+          fi
         fi
       fi
       printf '%s\t%s\t%s\t%s\t%s\t%s\n' \

@@ -10,7 +10,7 @@ gw_cli_bounded() {
 
 gw_cli_resolve() {
   local path="$1" target count=0 directory
-  [[ "$path" == /* && "$path" != *$'\n'* && "$path" != *$'\t'* ]] || return 1
+  [[ "$path" == /* && "$path" != *[[:cntrl:]]* ]] || return 1
   while [[ "$count" -lt 20 ]]; do
     directory="$(cd -P -- "$(dirname -- "$path")" 2>/dev/null && pwd -P)" || return 1
     path="$directory/$(basename -- "$path")"
@@ -67,7 +67,7 @@ gw_claude_ownership_report() {
   brew_bin="${GROUNDWORK_BREW_BIN:-}"
   [[ -n "$brew_bin" ]] || brew_bin="$(command -v brew || true)"
   prefix="$(gw_cli_bounded "$brew_bin" --prefix 2>/dev/null)" || prefix=''
-  if [[ "$prefix" != /* || "$prefix" == *$'\n'* || "$prefix" == *$'\t'* ]]; then
+  if [[ "$prefix" != /* || "$prefix" == *[[:cntrl:]]* ]]; then
     printf 'Claude Code effective version: %s (owner: %s)\n' "$effective_version" "$owner"
     echo 'Claude Code warning: Homebrew prefix unavailable; freshness comparison is unknown.'
     return 0
@@ -112,7 +112,7 @@ gw_claude_dual_install_report() {
   [[ -n "$brew_bin" ]] || brew_bin="$(command -v brew || true)"
   [[ -n "$brew_bin" ]] || return 0
   prefix="$(gw_cli_bounded "$brew_bin" --prefix 2>/dev/null)" || return 0
-  [[ "$prefix" == /* && "$prefix" != *$'\n'* && "$prefix" != *$'\t'* ]] || return 0
+  [[ "$prefix" == /* && "$prefix" != *[[:cntrl:]]* ]] || return 0
   managed="$prefix/bin/claude"
   managed_real="$(gw_cli_resolve "$managed")" || return 0
   case "$managed_real" in "$prefix/Caskroom/claude-code@latest/"*) ;; *) return 0 ;; esac
@@ -132,6 +132,105 @@ gw_claude_dual_install_report() {
     echo 'Remove the native copy, with a private rollback backup: groundwork-claude-owner homebrew --yes'
   fi
   printf 'Point the T3 Code Claude provider Binary path at the chosen owner: %s\n' "$chosen"
+  return 0
+}
+
+# Read a T3 CLI version token from `t3 --version` (e.g.
+# `t3 v0.1.19-nightly.20261230.7045`). Accepts only a bounded semver-like token
+# so callers fall back to unknown and never print control sequences.
+gw_t3_cli_version() {
+  local output first_line word candidate
+  local -a words=()
+  local version_re='^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[A-Za-z0-9._+-]{1,64})?$'
+  output="$(gw_cli_bounded "$1" --version 2>/dev/null)" || return 1
+  IFS= read -r first_line <<<"$output"
+  IFS=$' \t' read -r -a words <<<"$first_line"
+  for word in ${words[@]+"${words[@]}"}; do
+    candidate="${word#v}"
+    if [[ "$candidate" =~ $version_re ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Report only: detect a second `t3` command in Homebrew's bin directory
+# alongside Groundwork's standalone CLI (~/.local/bin/t3). Never modifies or
+# deletes either file.
+gw_t3_dual_install_report() {
+  local standalone_dir t3_home standalone brew_bin prefix brew_t3
+  local standalone_real brew_real standalone_version brew_version
+  local raw_target target_path target_parent target_norm
+  local t3_home_expected t3_home_real t3_home_real_expected is_desktop_symlink=0
+
+  standalone_dir="${T3CODE_INSTALL_BIN_DIR:-}"
+  if [[ "$standalone_dir" != /* || "$standalone_dir" == *[[:cntrl:]]* ]]; then
+    standalone_dir="$HOME/.local/bin"
+  fi
+  standalone="$standalone_dir/t3"
+  [[ -e "$standalone" || -L "$standalone" ]] || return 0
+
+  t3_home="${T3CODE_HOME:-}"
+  if [[ "$t3_home" != /* || "$t3_home" == *[[:cntrl:]]* ]]; then
+    t3_home="$HOME/.t3"
+  fi
+
+  brew_bin="${GROUNDWORK_BREW_BIN:-}"
+  [[ -n "$brew_bin" ]] || brew_bin="$(command -v brew || true)"
+  [[ -n "$brew_bin" ]] || return 0
+  prefix="$(gw_cli_bounded "$brew_bin" --prefix 2>/dev/null)" || return 0
+  [[ "$prefix" == /* && "$prefix" != *[[:cntrl:]]* ]] || return 0
+  brew_t3="$prefix/bin/t3"
+  [[ -e "$brew_t3" || -L "$brew_t3" ]] || return 0
+
+  standalone_real="$(gw_cli_resolve "$standalone" || true)"
+  brew_real="$(gw_cli_resolve "$brew_t3" || true)"
+  if [[ -n "$standalone_real" && "$standalone_real" == "$brew_real" ]]; then
+    return 0
+  fi
+
+  standalone_version="$(gw_t3_cli_version "$standalone")" || standalone_version=unknown
+  brew_version="$(gw_t3_cli_version "$brew_t3")" || brew_version=unknown
+
+  t3_home_expected="${t3_home%/}/bin/t3"
+  t3_home_real="$(cd -P -- "$t3_home" 2>/dev/null && pwd -P || true)"
+  t3_home_real_expected="${t3_home_real:+${t3_home_real%/}/bin/t3}"
+
+  if [[ -L "$brew_t3" ]]; then
+    raw_target="$(readlink -- "$brew_t3" 2>/dev/null || true)"
+    if [[ -n "$raw_target" && ! "$raw_target" =~ [[:cntrl:]] ]]; then
+      target_path="$raw_target"
+      if [[ "$target_path" != /* ]]; then
+        target_path="$prefix/bin/$target_path"
+      fi
+      target_parent="$(cd -P -- "$(dirname -- "$target_path")" 2>/dev/null && pwd -P || true)"
+      target_norm="${target_parent:+${target_parent%/}/$(basename -- "$target_path")}"
+      if [[ "$target_path" == "$t3_home_expected" ]] \
+        || [[ -n "$target_norm" && ("$target_norm" == "$t3_home_expected" || (-n "$t3_home_real_expected" && "$target_norm" == "$t3_home_real_expected")) ]]; then
+        is_desktop_symlink=1
+      fi
+    fi
+    if [[ "$is_desktop_symlink" -eq 0 && -n "$brew_real" ]] \
+      && [[ "$brew_real" == "$t3_home_expected" || (-n "$t3_home_real_expected" && "$brew_real" == "$t3_home_real_expected") ]]; then
+      is_desktop_symlink=1
+    fi
+  fi
+
+  if [[ "$is_desktop_symlink" -eq 1 ]]; then
+    printf 'T3 Code warning: two t3 commands are installed: standalone %s (version %s) and %s (version %s, desktop PATH symlink to %s/bin/t3).\n' \
+      "$standalone" "$standalone_version" "$brew_t3" "$brew_version" "${t3_home%/}"
+  else
+    printf 'T3 Code warning: two t3 commands are installed: standalone %s (version %s) and %s (version %s).\n' \
+      "$standalone" "$standalone_version" "$brew_t3" "$brew_version"
+  fi
+  printf 'T3 Code chosen CLI owner: %s (Groundwork standalone CLI installer; Homebrew t3-code@nightly manages only the desktop .app bundle).\n' \
+    "$standalone"
+  if [[ "$is_desktop_symlink" -eq 1 ]]; then
+    printf 'Optional cleanup to keep a single t3 on PATH: rm %s\n' "$brew_t3"
+  else
+    printf 'Inspect %s before removing it manually; Groundwork never deletes it automatically.\n' "$brew_t3"
+  fi
   return 0
 }
 
@@ -170,7 +269,7 @@ gw_t3_claude_report() {
   local homebrew_claude="/opt/homebrew/bin/claude" id setting where resolved real
   case "$owner" in homebrew | native) ;; *) owner=homebrew ;; esac
   t3_home="${T3CODE_HOME:-}"
-  [[ "$t3_home" == /* ]] || t3_home="$HOME/.t3"
+  [[ "$t3_home" == /* && "$t3_home" != *[[:cntrl:]]* ]] || t3_home="$HOME/.t3"
   if [[ ! -d "$t3_home" ]]; then
     echo "T3 Code: $t3_home not found; Claude resolution not checked."
     return 0
@@ -179,7 +278,7 @@ gw_t3_claude_report() {
   brew_bin="${GROUNDWORK_BREW_BIN:-}"
   [[ -n "$brew_bin" ]] || brew_bin="$(command -v brew || true)"
   if [[ -n "$brew_bin" ]] && prefix="$(gw_cli_bounded "$brew_bin" --prefix 2>/dev/null)" \
-    && [[ "$prefix" == /* && "$prefix" != *$'\n'* ]]; then
+    && [[ "$prefix" == /* && "$prefix" != *[[:cntrl:]]* ]]; then
     homebrew_claude="$prefix/bin/claude"
   fi
   entries=""
@@ -292,7 +391,7 @@ gw_t3_claude_subagent_caps_report() {
   local names=(CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH)
   local values=(4 1) states=() separator=$'\x1f'
   t3_home="${T3CODE_HOME:-}"
-  [[ "$t3_home" == /* ]] || t3_home="$HOME/.t3"
+  [[ "$t3_home" == /* && "$t3_home" != *[[:cntrl:]]* ]] || t3_home="$HOME/.t3"
   if [[ ! -d "$t3_home" ]]; then
     echo "T3 Code: $t3_home not found; subagent caps not applicable."
     return 0

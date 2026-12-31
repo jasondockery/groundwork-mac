@@ -14,6 +14,7 @@ cleanup() {
   for group_file in \
     "$fixture/process-group" \
     "$fixture/owner-death-group" \
+    "$fixture/sigstop-owner-death-group" \
     "$fixture/nested-group" \
     "$fixture/release-refused-group" \
     "$fixture/status-channel-exception-group"; do
@@ -298,6 +299,35 @@ fi
 # so allow grace plus scheduling slack on loaded CI runners (up to ~10s).
 wait_for_process_group_gone "$owner_death_group" 200
 rm -f "$fixture/owner-death-group" "$fixture/owner-death-descendant"
+
+# Deterministic regression for mid-SIGSTOP owner death (CI failure 52770066009):
+# freezing the inner process group in SIGSTOP before killing the outer owner
+# must still tear down the frozen group via the out-of-group owner lifeline.
+set +e
+"$runner" --seconds 30 --grace-seconds 1 -- \
+  "$fixture/hang" "$fixture/sigstop-owner-death-group" "$fixture/sigstop-owner-death-descendant" \
+  >"$fixture/sigstop-owner-death.out" 2>"$fixture/sigstop-owner-death.err" &
+sigstop_owner_runner=$!
+set -e
+wait_for_file "$fixture/sigstop-owner-death-group" 80
+sigstop_group="$(<"$fixture/sigstop-owner-death-group")"
+kill -STOP -- "-$sigstop_group"
+kill -KILL "$sigstop_owner_runner"
+set +e
+wait "$sigstop_owner_runner"
+status=$?
+set -e
+[[ "$status" -eq 137 ]] || {
+  echo "sigstop-owner-death runner returned $status, expected 137" >&2
+  exit 1
+}
+if ! wait_for_literal "$fixture/sigstop-owner-death.err" \
+  'outer owner disappeared; cancelling validator process group' 160; then
+  cat "$fixture/sigstop-owner-death.err" >&2
+  exit 1
+fi
+wait_for_process_group_gone "$sigstop_group" 100
+rm -f "$fixture/sigstop-owner-death-group" "$fixture/sigstop-owner-death-descendant"
 
 cat >"$fixture/nested-runner" <<'SH'
 #!/usr/bin/env bash
