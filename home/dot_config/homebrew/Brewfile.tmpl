@@ -145,6 +145,9 @@ cask "betterdisplay"          # display resolution presets, DDC brightness, layo
 cask "vorssaint"              # Apple Silicon menu-bar toolkit. macOS 14 or newer. Omarchy keeps its own bar.
 {{- end }}
 
+# Groundwork's T3 CLI installer (run_after_21-t3-code.sh.tmpl) owns ~/.local/bin/t3.
+# Homebrew's t3-code@nightly cask manages /Applications/T3 Code (Nightly).app in
+# the self-updating cask lane, skipping downloads when Info.plist is already >= cask version.
 cask "t3-code@nightly"       # selected T3 Code train; provider sign-in remains local
 # Developer desktop apps are installed on every desktop Mac.
 cask "claude"

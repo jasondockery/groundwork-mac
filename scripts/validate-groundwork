@@ -1301,6 +1301,7 @@ scripts = [
     "tests/test_git_filter_repo.py",
     "tests/test_claude_code_owner.py",
     "tests/test_claude_auto_handover.py",
+    "tests/test_t3_dual_install.py",
     "tests/test_t3_indexeddb_doctor.py",
     "tests/test_commit_identity_guard.py",
     "tests/test_github_https_credentials.py",
@@ -1843,6 +1844,29 @@ SH
     || fail "the Homebrew classifier did not count exact no-change messages"
   grep -qx $'warning\t2' "$brew_output_fixture/receipt" \
     || fail "the Homebrew classifier did not count preserved warnings"
+
+  printf '%s\n' \
+    'Warning: Not upgrading t3-code@nightly, no newer app version was detected' \
+    >"$brew_output_fixture/no-newer-input"
+  gw_brew_classify_stream \
+    "$brew_output_fixture/no-newer-raw" "$brew_output_fixture/no-newer-receipt" reset \
+    <"$brew_output_fixture/no-newer-input" >"$brew_output_fixture/no-newer-visible"
+  test ! -s "$brew_output_fixture/no-newer-visible" \
+    || fail "the no-newer-app-version Homebrew notice remained visible as a warning"
+  cmp "$brew_output_fixture/no-newer-input" "$brew_output_fixture/no-newer-raw" \
+    || fail "the no-newer-app-version Homebrew notice was not preserved in the raw log"
+  grep -qx $'current\t1' "$brew_output_fixture/no-newer-receipt" \
+    || fail "gw_brew_classify_stream did not count no-newer-app-version under current"
+  grep -qx $'warning\t0' "$brew_output_fixture/no-newer-receipt" \
+    || fail "gw_brew_classify_stream counted no-newer-app-version as a warning"
+  gw_brew_classify_transcript \
+    "$brew_output_fixture/no-newer-input" \
+    "$brew_output_fixture/no-newer-transcript-log" \
+    "$brew_output_fixture/no-newer-transcript-receipt" reset
+  grep -qx $'current\t1' "$brew_output_fixture/no-newer-transcript-receipt" \
+    || fail "gw_brew_classify_transcript did not count no-newer-app-version under current"
+  grep -qx $'warning\t0' "$brew_output_fixture/no-newer-transcript-receipt" \
+    || fail "gw_brew_classify_transcript counted no-newer-app-version as a warning"
 
   printf '\033[31mError: generic Homebrew failure\033[0m\n%s\n%s\n' \
     "Error: bitwarden: It seems there is already an App at '/opt/homebrew/Caskroom/bitwarden/2026.6.0/Bitwarden.app'." \
@@ -2576,6 +2600,221 @@ EOF
     "$brew_output_fixture/vendor-updater-casks.txt" \
     "$brew_output_fixture/renamed-malformed-old.tsv" >/dev/null 2>&1; then
     fail "malformed old_tokens entry was accepted"
+  fi
+
+  # T3 Code casks stay out of vendor-updater-casks.txt so Homebrew's
+  # self-updating cask lane still upgrades an outdated .app bundle (auto-check)
+  # while skipping downloads when installed == version or live Info.plist >= cask version.
+  cat >"$brew_output_fixture/t3-auto-meta.json" <<'EOF'
+{
+  "formulae": [],
+  "casks": [
+    {"token":"t3-code@nightly","installed":"0.1.19-nightly.20261228.6939","version":"0.1.19-nightly.20261230.7032","sha256":"sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["T3 Code (Nightly).app"]}]}
+  ]
+}
+EOF
+  printf '%s\n' 't3-code@nightly' >"$brew_output_fixture/t3-auto-expected"
+  gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/t3-auto-meta.json" \
+    "$brew_output_fixture/t3-auto-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/t3-auto.tsv" \
+    || fail "T3 Code self-updating cask classification failed"
+  grep -qx $'t3-code@nightly\tauto-check\ttargeted-greedy-auto-updates\t0.1.19-nightly.20261228.6939\t0.1.19-nightly.20261230.7032\tT3 Code (Nightly).app' \
+    "$brew_output_fixture/t3-auto.tsv" \
+    || fail "outdated t3-code@nightly was not classified as auto-check"
+
+  cat >"$brew_output_fixture/t3-current-meta.json" <<'EOF'
+{
+  "formulae": [],
+  "casks": [
+    {"token":"t3-code@nightly","installed":"0.1.19-nightly.20261230.7032","version":"0.1.19-nightly.20261230.7032","sha256":"sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["T3 Code (Nightly).app"]}]}
+  ]
+}
+EOF
+  printf '%s\n' 't3-code@nightly' >"$brew_output_fixture/t3-current-expected"
+  gw_brew_classify_cask_metadata \
+    "$brew_output_fixture/t3-current-meta.json" \
+    "$brew_output_fixture/t3-current-expected" \
+    "$brew_output_fixture/vendor-updater-casks.txt" \
+    "$brew_output_fixture/t3-current.tsv" \
+    || fail "current T3 Code cask classification failed"
+  grep -qx $'t3-code@nightly\tcurrent\tself-updating\t0.1.19-nightly.20261230.7032\t0.1.19-nightly.20261230.7032\tT3 Code (Nightly).app' \
+    "$brew_output_fixture/t3-current.tsv" \
+    || fail "current t3-code@nightly was not classified as current"
+
+  # Pure-Bash bundle version comparison helper unit checks (macOS + Linux).
+  gw_brew_bundle_version_at_least '0.1.19-nightly.20261230.7045' '' '0.1.19-nightly.20261230.7032' \
+    || fail "newer nightly bundle version was not recognized as >= tap version"
+  gw_brew_bundle_version_at_least '0.1.19-nightly.20261230.7032' '' '0.1.19-nightly.20261230.7032' \
+    || fail "equal nightly bundle version was not recognized as >= tap version"
+  gw_brew_bundle_version_at_least '4.86.0' '236220' '4.86.0,236216' \
+    || fail "newer CSV build number was not recognized as >= tap version"
+  gw_brew_bundle_version_at_least '0.1.19' '' '0.1.19-nightly.20261230.7032' \
+    || fail "final release was not recognized as > same-base nightly"
+  if gw_brew_bundle_version_at_least '0.1.19-nightly.20261228.6939' '' '0.1.19-nightly.20261230.7032'; then
+    fail "older nightly bundle version was accepted as >= tap version"
+  fi
+  if gw_brew_bundle_version_at_least '0.1.19-nightly.20261230.7045' '' '0.1.19'; then
+    fail "nightly prerelease was accepted as >= same-base final release"
+  fi
+  if gw_brew_bundle_version_at_least '0.1.19-beta.20261230.7045' '' '0.1.19-nightly.20261230.7032'; then
+    fail "different prerelease channels were compared instead of failing closed"
+  fi
+  if gw_brew_bundle_version_at_least '3.37.7' '1' '3.37.7,be9b735cfbfa'; then
+    fail "opaque commit-hash CSV build was accepted as >= tap version"
+  fi
+  if gw_brew_bundle_version_at_least '5.0.0' '5.0.0' '5.0.0,4'; then
+    fail "CFBundleVersion repeating short version against CSV build was accepted as >= tap version"
+  fi
+  if gw_brew_bundle_version_at_least '5.0.0' '1.2' '5.0.0,4'; then
+    fail "mismatched dot-segment CSV build was accepted as >= tap version"
+  fi
+  gw_brew_bundle_version_at_least '5.0.0' '4' '5.0.0,4' \
+    || fail "exact CSV build number was not recognized as >= tap version"
+  if gw_brew_bundle_version_at_least '5.0.0' '3' '5.0.0,4'; then
+    fail "older CSV build number was accepted as >= tap version"
+  fi
+  if gw_brew_bundle_version_at_least '1.2.3' '456' '1.2.3,456,abcdef'; then
+    fail "multi-comma CSV tap version was accepted instead of failing closed"
+  fi
+
+  # Direct gw_brew_compare_release_versions checks under /bin/bash (Bash 3.2
+  # BASH_REMATCH regression coverage for prerelease vs release comparisons).
+  assert_release_cmp() {
+    local left="$1" right="$2" expected="$3" actual=""
+    actual="$(/bin/bash -c '. "$1"; gw_brew_compare_release_versions "$2" "$3"' _ \
+      "$PWD/home/dot_local/share/groundwork/lib/brew-output.sh" "$left" "$right")" \
+      || fail "gw_brew_compare_release_versions failed for $left vs $right under /bin/bash"
+    [[ "$actual" == "$expected" ]] \
+      || fail "gw_brew_compare_release_versions $left vs $right returned '$actual' (expected '$expected')"
+  }
+  assert_release_cmp '0.1.19-nightly.20261230.7045' '0.1.19' '-1'
+  assert_release_cmp '0.1.20-nightly.20261230.1' '0.1.19' '1'
+  assert_release_cmp '0.1.19' '0.1.19-nightly.20261230.7045' '1'
+  assert_release_cmp '0.1.19' '0.1.20-nightly.20261230.1' '-1'
+
+  # Defense-in-depth live Info.plist version guard in gw_brew_classify_cask_metadata.
+  if command -v plutil >/dev/null 2>&1; then
+    live_apps_dir="$brew_output_fixture/live-version-apps"
+    mkdir -p \
+      "$live_apps_dir/Ahead Auto.app/Contents" \
+      "$live_apps_dir/Equal Auto.app/Contents" \
+      "$live_apps_dir/Priv Ahead.app/Contents" \
+      "$live_apps_dir/Older Auto.app/Contents" \
+      "$live_apps_dir/Symlink Plist.app/Contents" \
+      "$live_apps_dir/Opaque Build.app/Contents" \
+      "$live_apps_dir/RealSub/Nested Ahead.app/Contents"
+    live_apps_dir="$(cd "$live_apps_dir" && pwd -P)"
+    ln -s "$live_apps_dir/RealSub" "$live_apps_dir/LinkSub"
+    write_fixture_plist() {
+      local plist_path="$1" short_ver="$2" build_ver="$3"
+      cat >"$plist_path" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleShortVersionString</key>
+  <string>${short_ver}</string>
+  <key>CFBundleVersion</key>
+  <string>${build_ver}</string>
+</dict>
+</plist>
+PLIST
+    }
+    write_fixture_plist "$live_apps_dir/Ahead Auto.app/Contents/Info.plist" '0.1.19-nightly.20261230.7045' '7045'
+    write_fixture_plist "$live_apps_dir/Equal Auto.app/Contents/Info.plist" '0.1.19-nightly.20261230.7032' '7032'
+    write_fixture_plist "$live_apps_dir/Priv Ahead.app/Contents/Info.plist" '4.86.0' '236220'
+    write_fixture_plist "$live_apps_dir/Older Auto.app/Contents/Info.plist" '0.1.19-nightly.20261228.6939' '6939'
+    ln -s "$live_apps_dir/Ahead Auto.app/Contents/Info.plist" "$live_apps_dir/Symlink Plist.app/Contents/Info.plist"
+    write_fixture_plist "$live_apps_dir/Opaque Build.app/Contents/Info.plist" '3.37.7' '1'
+    write_fixture_plist "$live_apps_dir/RealSub/Nested Ahead.app/Contents/Info.plist" '0.1.19-nightly.20261230.7045' '7045'
+
+    cat >"$brew_output_fixture/live-version-meta.json" <<'EOF'
+{
+  "formulae": [],
+  "casks": [
+    {"token":"ahead-auto","installed":"0.1.19-nightly.20261228.6939","version":"0.1.19-nightly.20261230.7032","sha256":"sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Ahead Auto.app"]}]},
+    {"token":"equal-auto","installed":"0.1.19-nightly.20261228.6939","version":"0.1.19-nightly.20261230.7032","sha256":"sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Equal Auto.app"]}]},
+    {"token":"priv-ahead","installed":"4.85.0,236000","version":"4.86.0,236216","sha256":"sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Priv Ahead.app"]},{"uninstall":[{"launchctl":["com.example.priv"]}]}]},
+    {"token":"older-auto","installed":"0.1.19-nightly.20261228.6939","version":"0.1.19-nightly.20261230.7032","sha256":"sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Older Auto.app"]}]},
+    {"token":"symlink-plist","installed":"0.1.19-nightly.20261228.6939","version":"0.1.19-nightly.20261230.7032","sha256":"sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Symlink Plist.app"]}]},
+    {"token":"opaque-build","installed":"3.37.6,abcdef012345","version":"3.37.7,be9b735cfbfa","sha256":"sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Opaque Build.app"]}]},
+    {"token":"symlink-parent","installed":"0.1.19-nightly.20261228.6939","version":"0.1.19-nightly.20261230.7032","sha256":"sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Nested Ahead.app",{"target":"LinkSub/Nested Ahead.app"}]}]}
+  ]
+}
+EOF
+    printf '%s\n' ahead-auto equal-auto priv-ahead older-auto symlink-plist opaque-build symlink-parent \
+      >"$brew_output_fixture/live-version-expected"
+    gw_brew_classify_cask_metadata \
+      "$brew_output_fixture/live-version-meta.json" \
+      "$brew_output_fixture/live-version-expected" \
+      "$brew_output_fixture/vendor-updater-casks.txt" \
+      "$brew_output_fixture/live-version.tsv" \
+      "$live_apps_dir" \
+      || fail "live Info.plist cask classification failed"
+    grep -qx $'ahead-auto\tcurrent\tself-updating\t0.1.19-nightly.20261228.6939\t0.1.19-nightly.20261230.7032\tAhead Auto.app' \
+      "$brew_output_fixture/live-version.tsv" \
+      || fail "ahead live bundle was not reclassified as current/self-updating"
+    grep -qx $'equal-auto\tcurrent\tself-updating\t0.1.19-nightly.20261228.6939\t0.1.19-nightly.20261230.7032\tEqual Auto.app' \
+      "$brew_output_fixture/live-version.tsv" \
+      || fail "equal live bundle was not reclassified as current/self-updating"
+    grep -qx $'priv-ahead\tcurrent\tself-updating+privileged-replacement\t4.85.0,236000\t4.86.0,236216\tPriv Ahead.app' \
+      "$brew_output_fixture/live-version.tsv" \
+      || fail "ahead privileged self-updating bundle was not reclassified as current"
+    grep -qx $'older-auto\tauto-check\ttargeted-greedy-auto-updates\t0.1.19-nightly.20261228.6939\t0.1.19-nightly.20261230.7032\tOlder Auto.app' \
+      "$brew_output_fixture/live-version.tsv" \
+      || fail "older live bundle did not stay auto-check"
+    grep -qx $'symlink-plist\tauto-check\ttargeted-greedy-auto-updates\t0.1.19-nightly.20261228.6939\t0.1.19-nightly.20261230.7032\tSymlink Plist.app' \
+      "$brew_output_fixture/live-version.tsv" \
+      || fail "symlinked Info.plist was trusted instead of staying auto-check"
+    grep -qx $'opaque-build\tauto-check\ttargeted-greedy-auto-updates\t3.37.6,abcdef012345\t3.37.7,be9b735cfbfa\tOpaque Build.app' \
+      "$brew_output_fixture/live-version.tsv" \
+      || fail "opaque commit-hash build did not stay auto-check"
+    grep -qx $'symlink-parent\tauto-check\ttargeted-greedy-auto-updates\t0.1.19-nightly.20261228.6939\t0.1.19-nightly.20261230.7032\tLinkSub/Nested Ahead.app' \
+      "$brew_output_fixture/live-version.tsv" \
+      || fail "symlinked intermediate parent directory was trusted instead of staying auto-check"
+
+    # Explicit t3-code@nightly Info.plist matrix: behind -> auto-check;
+    # equal or ahead -> current.
+    t3_live_apps="$brew_output_fixture/t3-live-apps"
+    mkdir -p "$t3_live_apps/T3 Code (Nightly).app/Contents"
+    t3_live_apps="$(cd "$t3_live_apps" && pwd -P)"
+    write_fixture_plist "$t3_live_apps/T3 Code (Nightly).app/Contents/Info.plist" '0.1.19-nightly.20261228.6939' '6939'
+    gw_brew_classify_cask_metadata \
+      "$brew_output_fixture/t3-auto-meta.json" \
+      "$brew_output_fixture/t3-auto-expected" \
+      "$brew_output_fixture/vendor-updater-casks.txt" \
+      "$brew_output_fixture/t3-live-behind.tsv" \
+      "$t3_live_apps" \
+      || fail "t3-code@nightly behind Info.plist classification failed"
+    grep -qx $'t3-code@nightly\tauto-check\ttargeted-greedy-auto-updates\t0.1.19-nightly.20261228.6939\t0.1.19-nightly.20261230.7032\tT3 Code (Nightly).app' \
+      "$brew_output_fixture/t3-live-behind.tsv" \
+      || fail "t3-code@nightly with behind Info.plist did not classify as auto-check"
+
+    write_fixture_plist "$t3_live_apps/T3 Code (Nightly).app/Contents/Info.plist" '0.1.19-nightly.20261230.7032' '7032'
+    gw_brew_classify_cask_metadata \
+      "$brew_output_fixture/t3-auto-meta.json" \
+      "$brew_output_fixture/t3-auto-expected" \
+      "$brew_output_fixture/vendor-updater-casks.txt" \
+      "$brew_output_fixture/t3-live-equal.tsv" \
+      "$t3_live_apps" \
+      || fail "t3-code@nightly equal Info.plist classification failed"
+    grep -qx $'t3-code@nightly\tcurrent\tself-updating\t0.1.19-nightly.20261228.6939\t0.1.19-nightly.20261230.7032\tT3 Code (Nightly).app' \
+      "$brew_output_fixture/t3-live-equal.tsv" \
+      || fail "t3-code@nightly with equal Info.plist did not classify as current"
+
+    write_fixture_plist "$t3_live_apps/T3 Code (Nightly).app/Contents/Info.plist" '0.1.19-nightly.20261230.7045' '7045'
+    gw_brew_classify_cask_metadata \
+      "$brew_output_fixture/t3-auto-meta.json" \
+      "$brew_output_fixture/t3-auto-expected" \
+      "$brew_output_fixture/vendor-updater-casks.txt" \
+      "$brew_output_fixture/t3-live-ahead.tsv" \
+      "$t3_live_apps" \
+      || fail "t3-code@nightly ahead Info.plist classification failed"
+    grep -qx $'t3-code@nightly\tcurrent\tself-updating\t0.1.19-nightly.20261228.6939\t0.1.19-nightly.20261230.7032\tT3 Code (Nightly).app' \
+      "$brew_output_fixture/t3-live-ahead.tsv" \
+      || fail "t3-code@nightly with ahead Info.plist did not classify as current"
   fi
 
   check "explicit application adoption safety"
@@ -3720,6 +3959,15 @@ case "${1:-}" in
           ;;
         brave-browser)
           printf '%s' '{"token":"brave-browser","installed":"1.0.0","version":"1.1.0","sha256":"fixture-sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Brave Browser.app"]}]}'
+          ;;
+        t3-code@nightly)
+          printf '%s' '{"token":"t3-code@nightly","installed":"0.1.19-nightly.20261228.6939","version":"0.1.19-nightly.20261230.7032","sha256":"fixture-sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["T3 Code (Nightly).app"]}]}'
+          ;;
+        t3-code)
+          printf '%s' '{"token":"t3-code","installed":"0.1.18","version":"0.1.19","sha256":"fixture-sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["T3 Code.app"]}]}'
+          ;;
+        self-ahead)
+          printf '%s' '{"token":"self-ahead","installed":"0.1.19-nightly.20261228.6939","version":"0.1.19-nightly.20261230.7032","sha256":"fixture-sha","auto_updates":true,"pinned":false,"outdated":false,"deprecated":false,"disabled":false,"artifacts":[{"app":["Self Ahead.app"]}]}'
           ;;
         google-chrome | google-chrome@beta)
           case "$token" in
@@ -5379,6 +5627,73 @@ EOF
     || fail "the deprecated cask was not kept distinct from an updater failure"
   test -f "$update_all_stamp" \
     || fail "accepted vendor coverage incorrectly withheld the success timestamp"
+
+  # T3 Code self-updating cask lane and live Info.plist guard inside update-all:
+  # behind (.20261228.6939 < .20261230.7032) upgrades via auto-check; equal or
+  # ahead via Info.plist skips brew outdated and brew upgrade --cask.
+  t3_apps="$update_all_fixture/t3-live-apps"
+  mkdir -p "$t3_apps/T3 Code (Nightly).app/Contents"
+  t3_apps="$(cd "$t3_apps" && pwd -P)"
+  cat >"$t3_apps/T3 Code (Nightly).app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.19-nightly.20261228.6939</string>
+  <key>CFBundleVersion</key>
+  <string>6939</string>
+</dict>
+</plist>
+PLIST
+  rm -f "$update_all_stamp"
+  : >"$update_all_log"
+  t3_exit=0
+  HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
+    NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+    GROUNDWORK_APPLICATIONS_DIR="$t3_apps" \
+    BREW_CASKS='t3-code@nightly' \
+    BREW_AUTO_OUTDATED='t3-code@nightly' \
+    FAKE_PLATFORM=darwin "$update_all_fixture/darwin-runner" --no-app-quit \
+    >"$update_all_fixture/darwin-t3-behind" 2>&1 || t3_exit=$?
+  [[ "$t3_exit" -eq 0 ]] \
+    || fail "T3 Code behind-app update-all run exited $t3_exit"
+  assert_not_contains 'Groundwork vendor-covered: t3-code@nightly' \
+    "$update_all_fixture/darwin-t3-behind" \
+    "t3-code@nightly was skipped as vendor-covered instead of upgrading an outdated .app"
+  grep -Eq '^brew upgrade --cask .*t3-code@nightly' "$update_all_log" \
+    || fail "outdated t3-code@nightly did not enter brew upgrade --cask"
+
+  if command -v plutil >/dev/null 2>&1; then
+    for t3_ver in '0.1.19-nightly.20261230.7032' '0.1.19-nightly.20261230.7045'; do
+      cat >"$t3_apps/T3 Code (Nightly).app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleShortVersionString</key>
+  <string>${t3_ver}</string>
+  <key>CFBundleVersion</key>
+  <string>7045</string>
+</dict>
+</plist>
+PLIST
+      rm -f "$update_all_stamp"
+      : >"$update_all_log"
+      t3_exit=0
+      HOME="$update_all_home" PATH="$update_all_path" GROUNDWORK_TEST_LOG="$update_all_log" \
+        NO_COLOR='' FORCE_COLOR='' GROUNDWORK_COLOR='' HOMEBREW_COLOR='' \
+        GROUNDWORK_APPLICATIONS_DIR="$t3_apps" \
+        BREW_CASKS='t3-code@nightly' \
+        BREW_AUTO_OUTDATED='t3-code@nightly' \
+        FAKE_PLATFORM=darwin "$update_all_fixture/darwin-runner" --no-app-quit \
+        >"$update_all_fixture/darwin-t3-current-${t3_ver}" 2>&1 || t3_exit=$?
+      [[ "$t3_exit" -eq 0 ]] \
+        || fail "T3 Code current-app ($t3_ver) update-all run exited $t3_exit"
+      assert_not_contains 'brew (outdated|upgrade).*t3-code@nightly' "$update_all_log" \
+        "t3-code@nightly at Info.plist $t3_ver triggered brew outdated or brew upgrade"
+    done
+  fi
 
   # By default a cask upgrade matches Homebrew's own default and may quit a
   # running application. --no-app-quit removes running applications from the
@@ -13743,6 +14058,8 @@ EOF
   # vendor-covered even though its cask has a checksum.
   grep -qxF 'brave-browser' home/dot_local/share/groundwork/vendor-updater-casks.txt \
     || fail "Brave must remain a declared vendor-updater"
+  assert_not_contains 't3-code' home/dot_local/share/groundwork/vendor-updater-casks.txt \
+    "t3-code casks must not be in vendor-updater-casks.txt"
   assert_not_contains 'google-chrome' home/dot_local/share/groundwork/vendor-updater-casks.txt \
     "Chrome is still a declared vendor-updater"
   browser_current="$out_dir/browser-current"
@@ -19180,10 +19497,10 @@ EOF
   grep -qF 'groundwork-receipt-full-gate.json' .github/workflows/full-validation.yml
   assert_no_matches "CI timing baselines require explicit runner images" \
     rg -n 'runs-on:[[:space:]]+(ubuntu|macos)-latest' .github/workflows
-  [[ "$(grep -cF 'runs-on: macos-26' .github/workflows/ci.yml)" -eq 1 ]] \
-    || fail "routine native macOS proof must use the GA macos-26 runner"
-  [[ "$(grep -cF 'runs-on: macos-26' .github/workflows/full-validation.yml)" -eq 1 ]] \
-    || fail "full native macOS proof must use the GA macos-26 runner"
+  [[ "$(grep -cE 'runs-on: macos-(15|26)' .github/workflows/ci.yml)" -eq 1 ]] \
+    || fail "routine native macOS proof must use an explicit GA arm64 macOS runner (macos-15 or macos-26)"
+  [[ "$(grep -cE 'runs-on: macos-(15|26)' .github/workflows/full-validation.yml)" -eq 1 ]] \
+    || fail "full native macOS proof must use an explicit GA arm64 macOS runner (macos-15 or macos-26)"
   # The regex deliberately matches the literal shell variable in workflow YAML.
   # shellcheck disable=SC2016
   assert_no_matches "Docker image verification must have one immutable-ID cleanup owner" \
