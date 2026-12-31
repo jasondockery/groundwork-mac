@@ -57,6 +57,14 @@
       "matchDepNames": ["python"],
       "matchFileNames": ["home/dot_config/mise/config.toml"],
       "versioning": "semver-partial"
+    },
+    {
+      "description": "Hold GitHub-hosted macOS workflow runners on macos-15: macos-26 arm64 runner acquisition timed out repeatedly during US daytime and evening hours (#225, #228; #229 only acquired a runner at 08:00Z off-peak), while macOS 26 hardware is validated locally.",
+      "matchManagers": ["github-actions"],
+      "matchDatasources": ["github-runners"],
+      "matchDepNames": ["macos"],
+      "matchFileNames": [".github/workflows/**"],
+      "allowedVersions": "<26"
     }
   ]
 }
