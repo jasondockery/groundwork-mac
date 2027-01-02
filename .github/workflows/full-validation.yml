@@ -7,7 +7,7 @@ run-name: >-
 
 on:
   schedule:
-    - cron: "17 6 * * *"
+    - cron: "37 8 * * *"
   workflow_dispatch:
 
 permissions:
@@ -95,9 +95,11 @@ jobs:
   full_macos:
     name: full-macos
     runs-on: macos-15
-    # Includes +20m headroom for GitHub-hosted macos-15 arm64 runner queue
-    # acquisition. Post-acquisition runtime stays bounded by --job-budget-seconds
-    # (2100s) and --validation-deadline-seconds (2400s).
+    # timeout-minutes bounds post-acquisition job execution only (GitHub Actions
+    # does not apply it to runner queue time); the off-peak cron schedule above
+    # avoids GitHub-hosted macos-15 arm64 runner queue-acquisition timeouts.
+    # Execution itself stays bounded by --job-budget-seconds (2100s) and
+    # --validation-deadline-seconds (2400s).
     timeout-minutes: 70
     steps:
       - name: Record job start
